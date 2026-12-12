@@ -38,6 +38,18 @@ Test various address selection rules in redirect rules.
 			"masq6": 1
 		}
 	],
+	"ipset": [
+		{
+			"name": "dest-a",
+			"match": "dest_ip",
+			"entry": [ "198.51.100.10", "203.0.113.10" ]
+		},
+		{
+			"name": "dest-b",
+			"match": "dest_ip",
+			"entry": [ "198.51.100.20", "203.0.113.20" ]
+		}
+	],
 	"redirect": [
 		{
 			".description": "Ensure unspecified family with no src, dest or rewrite address is treated as IPv4 only",
@@ -75,6 +87,7 @@ Test various address selection rules in redirect rules.
 			"proto": "tcp",
 			"src_dport": "23",
 			"dest_ip": "192.168.26.100",
+			"dest_port": "23",
 			"reflection_src": "external"
 		},
 		{
@@ -117,8 +130,55 @@ Test various address selection rules in redirect rules.
 			"dest": "lan",
 			"proto": "tcp",
 			"src_dport": "27",
-			"dest_port": "27",
 			"target": "dnat"
+		},
+		{
+			".description": "Ensure inverse address match works properly",
+			"name": "Redirect test #9",
+			"src": "lan",
+			"dest": "wan",
+			"proto": "tcp udp",
+			"src_dport": "53",
+			"dest_ip": "192.168.1.53",
+			"src_ip": "!192.168.1.53",
+			"target": "dnat"
+		},
+		{
+			".description": "Ensure reflection uses the destination ipset instead of the WAN address",
+			"name": "Redirect test #9",
+			"src": "wan",
+			"dest": "lan",
+			"proto": "tcpudp",
+			"src_dport": "443",
+			"dest_ip": "192.168.26.100",
+			"dest_port": "8443",
+			"ipset": "dest-a",
+			"reflection": 1,
+			"target": "dnat"
+		},
+		{
+			".description": "Ensure reflection keeps different destination ipsets for forwards sharing a port",
+			"name": "Redirect test #10",
+			"src": "wan",
+			"dest": "lan",
+			"proto": "tcpudp",
+			"src_dport": "443",
+			"dest_ip": "192.168.26.200",
+			"dest_port": "9443",
+			"ipset": "dest-b",
+			"reflection": 1,
+			"target": "dnat"
+		}
+	],
+	"nat": [
+		{
+			".description": "Ensure that masq to specific port or port range rules work properly",
+			"name": "masq snat test #1",
+			"family": "ipv4",
+			"src": "wan",
+			"proto": "tcp udp",
+			"snat_port": "61000-62900",
+			"target": "MASQUERADE"
 		}
 	]
 }
@@ -135,6 +195,27 @@ table inet fw4
 flush table inet fw4
 
 table inet fw4 {
+	#
+	# Set definitions
+	#
+
+	set dest-a {
+		type ipv4_addr
+		elements = {
+			198.51.100.10,
+			203.0.113.10,
+		}
+	}
+
+	set dest-b {
+		type ipv4_addr
+		elements = {
+			198.51.100.20,
+			203.0.113.20,
+		}
+	}
+
+
 	#
 	# Defines
 	#
@@ -214,7 +295,16 @@ table inet fw4 {
 		ct status dnat ip daddr 192.168.26.100 tcp dport 22 counter jump accept_to_lan comment "!fw4: Redirect test #3"
 		ct status dnat ip daddr 192.168.26.100 tcp dport 23 counter jump accept_to_lan comment "!fw4: Redirect test #4"
 		ct status dnat ip6 daddr 2001:db8:1000:1::1234 tcp dport 25 counter jump accept_to_lan comment "!fw4: Redirect test #6"
+		ct status dnat ip daddr 192.168.26.100 tcp dport 8443 counter jump accept_to_lan comment "!fw4: Redirect test #9"
+		ct status dnat ip daddr 192.168.26.100 udp dport 8443 counter jump accept_to_lan comment "!fw4: Redirect test #9"
+		ct status dnat ip daddr 192.168.26.200 tcp dport 9443 counter jump accept_to_lan comment "!fw4: Redirect test #10"
+		ct status dnat ip daddr 192.168.26.200 udp dport 9443 counter jump accept_to_lan comment "!fw4: Redirect test #10"
 		jump drop_to_wan
+	}
+
+	chain accept_to_wan {
+		oifname "pppoe-wan" ct state invalid counter drop comment "!fw4: Prevent NAT leakage"
+		oifname "pppoe-wan" counter accept comment "!fw4: accept wan IPv4/IPv6 traffic"
 	}
 
 	chain drop_from_wan {
@@ -239,6 +329,12 @@ table inet fw4 {
 		ct status dnat ip daddr 192.168.26.100 tcp dport 22 counter jump accept_to_lan comment "!fw4: Redirect test #3 (reflection)"
 		ct status dnat ip daddr 192.168.26.100 tcp dport 23 counter jump accept_to_lan comment "!fw4: Redirect test #4 (reflection)"
 		ct status dnat ip6 daddr 2001:db8:1000:1::1234 tcp dport 25 counter jump accept_to_lan comment "!fw4: Redirect test #6 (reflection)"
+		ct status dnat ip saddr != 192.168.1.53 ip daddr 192.168.1.53 tcp dport 53 counter jump accept_to_wan comment "!fw4: Redirect test #9"
+		ct status dnat ip saddr != 192.168.1.53 ip daddr 192.168.1.53 udp dport 53 counter jump accept_to_wan comment "!fw4: Redirect test #9"
+		ct status dnat ip daddr 192.168.26.100 tcp dport 8443 counter jump accept_to_lan comment "!fw4: Redirect test #9 (reflection)"
+		ct status dnat ip daddr 192.168.26.100 udp dport 8443 counter jump accept_to_lan comment "!fw4: Redirect test #9 (reflection)"
+		ct status dnat ip daddr 192.168.26.200 tcp dport 9443 counter jump accept_to_lan comment "!fw4: Redirect test #10 (reflection)"
+		ct status dnat ip daddr 192.168.26.200 udp dport 9443 counter jump accept_to_lan comment "!fw4: Redirect test #10 (reflection)"
 		jump drop_to_lan
 	}
 
@@ -295,14 +391,20 @@ table inet fw4 {
 	}
 
 	chain dstnat_wan {
-		meta nfproto ipv4 tcp dport 22 counter dnat 192.168.26.100:22 comment "!fw4: Redirect test #3"
+		meta nfproto ipv4 tcp dport 22 counter dnat 192.168.26.100 comment "!fw4: Redirect test #3"
 		meta nfproto ipv4 tcp dport 23 counter dnat 192.168.26.100:23 comment "!fw4: Redirect test #4"
 		meta nfproto ipv6 tcp dport 25 counter dnat [2001:db8:1000:1::1234]:25 comment "!fw4: Redirect test #6"
 		meta nfproto ipv4 tcp dport 26 counter redirect to 26 comment "!fw4: Redirect test #7"
-		meta nfproto ipv6 tcp dport 27 counter redirect to 27 comment "!fw4: Redirect test #8"
+		meta nfproto ipv6 tcp dport 27 counter redirect comment "!fw4: Redirect test #8"
+		meta nfproto ipv4 tcp dport 443 ip daddr @dest-a counter dnat 192.168.26.100:8443 comment "!fw4: Redirect test #9"
+		meta nfproto ipv4 udp dport 443 ip daddr @dest-a counter dnat 192.168.26.100:8443 comment "!fw4: Redirect test #9"
+		meta nfproto ipv4 tcp dport 443 ip daddr @dest-b counter dnat 192.168.26.200:9443 comment "!fw4: Redirect test #10"
+		meta nfproto ipv4 udp dport 443 ip daddr @dest-b counter dnat 192.168.26.200:9443 comment "!fw4: Redirect test #10"
 	}
 
 	chain srcnat_wan {
+		meta nfproto ipv4 meta l4proto tcp counter masquerade to :61000-62900 comment "!fw4: masq snat test #1"
+		meta nfproto ipv4 meta l4proto udp counter masquerade to :61000-62900 comment "!fw4: masq snat test #1"
 		meta nfproto ipv4 masquerade comment "!fw4: Masquerade IPv4 wan traffic"
 		meta nfproto ipv6 masquerade comment "!fw4: Masquerade IPv6 wan traffic"
 	}
@@ -310,19 +412,29 @@ table inet fw4 {
 	chain dstnat_lan {
 		meta nfproto ipv4 udp dport 53 counter redirect to 53 comment "!fw4: Redirect test #1"
 		udp dport 53 counter redirect to 53 comment "!fw4: Redirect test #2"
-		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 10.11.12.194 tcp dport 22 dnat 192.168.26.100:22 comment "!fw4: Redirect test #3 (reflection)"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 10.11.12.194 tcp dport 22 dnat 192.168.26.100 comment "!fw4: Redirect test #3 (reflection)"
 		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 10.11.12.194 tcp dport 23 dnat 192.168.26.100:23 comment "!fw4: Redirect test #4 (reflection)"
 		ip6 saddr { 2001:db8:1000::/60, fd63:e2f:f706::/60 } ip6 daddr 2001:db8:54:321::2 tcp dport 25 dnat [2001:db8:1000:1::1234]:25 comment "!fw4: Redirect test #6 (reflection)"
+		ip saddr != 192.168.1.53 tcp dport 53 counter dnat 192.168.1.53 comment "!fw4: Redirect test #9"
+		ip saddr != 192.168.1.53 udp dport 53 counter dnat 192.168.1.53 comment "!fw4: Redirect test #9"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } tcp dport 443 ip daddr @dest-a dnat 192.168.26.100:8443 comment "!fw4: Redirect test #9 (reflection)"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } udp dport 443 ip daddr @dest-a dnat 192.168.26.100:8443 comment "!fw4: Redirect test #9 (reflection)"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } tcp dport 443 ip daddr @dest-b dnat 192.168.26.200:9443 comment "!fw4: Redirect test #10 (reflection)"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } udp dport 443 ip daddr @dest-b dnat 192.168.26.200:9443 comment "!fw4: Redirect test #10 (reflection)"
 	}
 
 	chain srcnat_lan {
 		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 192.168.26.100 tcp dport 22 snat 192.168.26.1 comment "!fw4: Redirect test #3 (reflection)"
 		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 192.168.26.100 tcp dport 23 snat 10.11.12.194 comment "!fw4: Redirect test #4 (reflection)"
 		ip6 saddr { 2001:db8:1000::/60, fd63:e2f:f706::/60 } ip6 daddr 2001:db8:1000:1::1234 tcp dport 25 snat 2001:db8:1000:1::1 comment "!fw4: Redirect test #6 (reflection)"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 192.168.26.100 tcp dport 8443 snat 192.168.26.1 comment "!fw4: Redirect test #9 (reflection)"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 192.168.26.100 udp dport 8443 snat 192.168.26.1 comment "!fw4: Redirect test #9 (reflection)"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 192.168.26.200 tcp dport 9443 snat 192.168.26.1 comment "!fw4: Redirect test #10 (reflection)"
+		ip saddr { 10.0.0.0/24, 192.168.26.0/24 } ip daddr 192.168.26.200 udp dport 9443 snat 192.168.26.1 comment "!fw4: Redirect test #10 (reflection)"
 	}
 
 	chain dstnat_noaddr {
-		meta nfproto ipv4 tcp dport 24 counter dnat 192.168.26.100:24 comment "!fw4: Redirect test #5"
+		meta nfproto ipv4 tcp dport 24 counter dnat 192.168.26.100 comment "!fw4: Redirect test #5"
 	}
 
 	chain srcnat_noaddr {

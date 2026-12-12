@@ -9,7 +9,7 @@
 {%+ if (redirect.iifnames): -%}
 	iifname {{ fw4.set(redirect.iifnames) }} {%+ endif -%}
 {%+ if (redirect.device): -%}
-	oifname {{ fw4.quote(redirect.device, true) }} {%+ endif -%}
+	{{ (redirect.target == "dnat") ? "iifname" : "oifname" }} {{ fw4.quote(redirect.device, true) }} {%+ endif -%}
 {%+ if (redirect.saddrs_pos): -%}
 	{{ fw4.ipproto(redirect.family) }} saddr {{ fw4.set(redirect.saddrs_pos) }} {%+ endif -%}
 {%+ if (redirect.saddrs_neg): -%}
@@ -37,7 +37,7 @@
 {%+ if (redirect.helper): -%}
 	ct helper{% if (redirect.helper.invert): %} !={% endif %} {{ fw4.quote(redirect.helper.name, true) }} {%+ endif -%}
 {%+ if (redirect.limit): -%}
-	limit rate {{ redirect.limit.rate }}/{{ redirect.limit.unit }}
+	limit rate{% if (redirect.limit.invert): %} over{% endif %} {{ redirect.limit.rate }}/{{ redirect.limit.unit }}
 	{%- if (redirect.limit_burst): %} burst {{ redirect.limit_burst }} packets{% endif %} {%+ endif -%}
 {%+ if (redirect.start_date && redirect.stop_date): -%}
 	meta time {{ fw4.datestamp(redirect.start_date) }}-{{ fw4.datestamp(redirect.stop_date) }} {%+
@@ -61,10 +61,10 @@
 	}} {{ fw4.hex(redirect.mark.mark) }} {%+ endif -%}
 {%+ if (redirect.mark && redirect.mark.mask == 0xFFFFFFFF): -%}
 	meta mark{% if (redirect.mark.invert): %} !={% endif %} {{ fw4.hex(redirect.mark.mark) }} {%+ endif -%}
-{%+ if (redirect.ipset): -%}
-	{{ fw4.concat(redirect.ipset.fields) }}{{
-		redirect.ipset.invert ? ' !=' : ''
-	}} @{{ redirect.ipset.name }} {%+ endif -%}
+{%+ for (let set in redirect.setmatches): -%}
+	{{ fw4.concat(set.fields) }}{{
+		set.invert ? ' !=' : ''
+	}} @{{ set.name }} {%+ endfor -%}
 {%+ if (redirect.log && redirect.log_limit): -%}
 	limit rate {{ redirect.log_limit.rate }}/{{ redirect.log_limit.unit }} log prefix {{ fw4.quote(redirect.log, true) }}
 		{%+ include("redirect.uc", { fw4, zone, redirect: { ...redirect, log: 0 } }) %}
@@ -78,8 +78,14 @@
 	log prefix {{ fw4.quote(redirect.log, true) }} {%+ endif -%}
 {%   if (redirect.target == "redirect"): -%}
 	redirect{% if (redirect.rport): %} to {{ fw4.port(redirect.rport) }}{% endif %}
-{%-  elif (redirect.target == "accept" || redirect.target == "masquerade"): -%}
+{%-  elif (redirect.target == "accept"): -%}
 	{{ redirect.target }}
+{%-  elif (redirect.target == "masquerade"): -%}
+	{{ redirect.target }}{% if (redirect.rport): %} to :{{ fw4.port(redirect.rport) }}{% endif %}
+{%-  elif (redirect.prefix_map): -%}
+	{{ redirect.target }} {{ fw4.ipproto(redirect.family) }} prefix to {{ fw4.ipproto(redirect.family) }} {{
+		(redirect.target == "snat") ? "saddr" : "daddr"
+	}} map { {{ redirect.prefix_map[0] }} : {{ redirect.prefix_map[1] }} }
 {%-  else -%}
 	{{ redirect.target }} {{ redirect.raddr ? fw4.host(redirect.raddr, redirect.rport != null) : '' }}
 	{%- if (redirect.rport): %}:{{ fw4.port(redirect.rport) }}{% endif %}

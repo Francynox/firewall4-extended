@@ -208,8 +208,6 @@ table inet fw4 {
 
 	chain prerouting {
 		type filter hook prerouting priority filter; policy accept;
-		iifname { "vh-c1", "vc-c1" } jump helper_cont_c1 comment "!fw4: Handle cont_c1 IPv4/IPv6 helper assignment"
-		iifname "br-lan" jump helper_lan comment "!fw4: Handle lan IPv4/IPv6 helper assignment"
 	}
 
 	chain handle_reject {
@@ -230,9 +228,6 @@ table inet fw4 {
 		meta l4proto udp counter jump accept_to_lan comment "!fw4: ubus:c1_gw[static] rule 1"
 		ct status dnat ip daddr 10.5.6.0 tcp dport 443 counter jump accept_to_cont_c1 comment "!fw4: ubus:c1_gw[static] redirect 3 (reflection)"
 		jump drop_to_cont_c1
-	}
-
-	chain helper_cont_c1 {
 	}
 
 	chain accept_to_cont_c1 {
@@ -257,9 +252,6 @@ table inet fw4 {
 
 	chain forward_lan {
 		jump accept_to_lan
-	}
-
-	chain helper_lan {
 	}
 
 	chain accept_from_lan {
@@ -315,7 +307,7 @@ table inet fw4 {
 	}
 
 	chain dstnat_cont_c1 {
-		ip saddr 10.5.6.0/31 ip daddr 10.11.12.194 tcp dport 443 dnat 10.5.6.0:443 comment "!fw4: ubus:c1_gw[static] redirect 3 (reflection)"
+		ip saddr 10.5.6.0/31 ip daddr 10.11.12.194 tcp dport 443 dnat 10.5.6.0 comment "!fw4: ubus:c1_gw[static] redirect 3 (reflection)"
 	}
 
 	chain srcnat_cont_c1 {
@@ -323,7 +315,7 @@ table inet fw4 {
 	}
 
 	chain dstnat_wan {
-		meta nfproto ipv4 tcp dport 443 counter dnat 10.5.6.0:443 comment "!fw4: ubus:c1_gw[static] redirect 3"
+		meta nfproto ipv4 tcp dport 443 counter dnat 10.5.6.0 comment "!fw4: ubus:c1_gw[static] redirect 3"
 	}
 
 	chain srcnat_wan {

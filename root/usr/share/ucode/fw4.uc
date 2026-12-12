@@ -10,6 +10,7 @@ const NO_INVERT    = 0x04;
 const UNSUPPORTED  = 0x08;
 const REQUIRED     = 0x10;
 const DEPRECATED   = 0x20;
+const LITERAL_LIST = 0x40; /* with PARSE_LIST: a scalar value is one element, do not split it at whitespace */
 
 const ipv4_icmptypes = {
 	"any": [ 0xFF, 0, 0xFF ],
@@ -358,6 +359,20 @@ function ensure_tcpudp(x) {
 	return false;
 }
 
+/* RFC 6296 maps one prefix to one prefix of the same length */
+function npt_prefixes_valid(internal, external) {
+	let i = internal?.addrs, e = external?.addrs;
+
+	if (length(i) != 1 || length(e) != 1)
+		return false;
+
+	i = i[0];
+	e = e[0];
+
+	return !i.invert && !i.range && !e.range && i.bits >= 0 &&
+		i.family == e.family && i.bits == e.bits;
+}
+
 let is_family = (x, v) => (!x.family || x.family == v);
 let family_is_ipv4 = (x) => (!x.family || x.family == 4);
 let family_is_ipv6 = (x) => (!x.family || x.family == 6);
@@ -376,7 +391,7 @@ function infer_family(f, objects) {
 
 			if (!res) {
 				res = obj.family;
-				by = obj.desc;
+				by = desc;
 				continue;
 			}
 
@@ -423,24 +438,62 @@ function map_setmatch(set, match, proto) {
 	return fields;
 }
 
-function resolve_lower_devices(devstatus, devname) {
+const IFNAMSIZ = 16;
+const wds_port_re = /^(.+)\.sta[0-9]+$/;
+const wireless_uevent_re = /(^|\n)DEVTYPE=wlan(\n|$)/;
+
+function device_is_wireless(devname) {
+	let uevent = fs.readfile(`/sys/class/net/${devname}/uevent`);
+
+	return uevent != null && match(uevent, wireless_uevent_re) != null;
+}
+
+/* hostapd creates the port of a 4-address station as <bss>.sta<aid> when
+   the station associates, after the ruleset was written. A hook with the
+   name prefix binds the port when it registers, so it does not wait for
+   the next reload. Every wireless member gets the prefix, because a reload
+   at boot runs before the first station associates. Name prefixes in a
+   flowtable need Linux 6.17; an older kernel refuses them, so it keeps
+   the port names. */
+function resolve_offload_port(devname, use_prefix) {
+	if (!use_prefix)
+		return [ devname ];
+
+	let m = match(devname, wds_port_re);
+
+	if (m)
+		return [ `${m[1]}.sta*` ];
+
+	/* A port name needs the prefix and at least one digit within
+	   IFNAMSIZ - 1 characters, and the kernel keeps the prefix in a buffer
+	   of IFNAMSIZ. A longer member cannot have a WDS port. */
+	if (!device_is_wireless(devname) || length(devname) + length(".sta0") >= IFNAMSIZ)
+		return [ devname ];
+
+	return [ devname, `${devname}.sta*` ];
+}
+
+function resolve_lower_devices(devstatus, devname, use_prefix) {
 	let dir = fs.opendir(`/sys/class/net/${devname}`);
 	let devs = [];
 
 	if (dir) {
-		switch (devstatus[devname]?.devtype) {
+		let devtype = devstatus[devname]?.devtype ??
+			match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1];
+
+		switch (devtype) {
 		case 'vlan':
 		case 'bridge':
 			let e;
 
 			while ((e = dir.read()) != null)
 				if (index(e, "lower_") === 0)
-					push(devs, ...resolve_lower_devices(devstatus, substr(e, 6)));
+					push(devs, ...resolve_lower_devices(devstatus, substr(e, 6), use_prefix));
 
 			break;
 
 		default:
-			push(devs, devname);
+			push(devs, ...resolve_offload_port(devname, use_prefix));
 
 			break;
 		}
@@ -505,12 +558,13 @@ return {
 		return v;
 	},
 
-	resolve_hw_offload_devices: function() {
-		if (!this.default_option("flow_offloading_hw"))
-			return null;
+	resolve_offload_devices: function() {
+		if (!this.default_option("flow_offloading"))
+			return [];
 
 		let devstatus = null;
-		let devices = null;
+		let devices = [];
+		let use_prefix = (this.kernel >= 0x06110000);
 		let bus = ubus.connect();
 
 		if (bus) {
@@ -518,40 +572,33 @@ return {
 			bus.disconnect();
 		}
 
-		for (let zone in this.zones())
-			for (let device in zone.related_physdevs)
-				push(devices ||= [], ...resolve_lower_devices(devstatus, device));
+		// the zone devices with the devices below them, and the layer 3
+		// device of each zone network, such as a WireGuard interface
+		let related = [];
 
-		if (!devices)
-			return null;
+		for (let zone in this.zones())
+			push(related, ...zone.related_physdevs, ...zone.related_l3devs);
+
+		for (let device in uniq(related))
+			push(devices, ...resolve_lower_devices(devstatus, device, use_prefix));
+
+		// devices a zone names directly, such as a bridge of a container
+		// runtime; a wildcard becomes a name prefix, which needs Linux 6.17
+		for (let zone in this.zones())
+			for (let device in to_array(zone.device))
+				if (!device.invert && device.device != '+')
+					push(devices, ...(!device.wildcard
+						? resolve_lower_devices(devstatus, device.device, use_prefix)
+						: use_prefix ? [ device.device ] : []));
 
 		devices = sort(uniq(devices));
 
-		if (!nft_try_hw_offload(devices)) {
+		// the same devices serve a hardware flowtable: the software path
+		// takes the flows the hardware does not
+		if (this.default_option("flow_offloading_hw") &&
+		    length(devices) && !nft_try_hw_offload(devices)) {
 			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
 			this.state.defaults.flow_offloading_hw = false;
-
-			return null;
-		}
-
-		return devices;
-	},
-
-	resolve_offload_devices: function() {
-		if (!this.default_option("flow_offloading"))
-			return [];
-
-		let devices = this.resolve_hw_offload_devices();
-
-		if (!devices) {
-			devices = [];
-
-			for (let zone in this.zones())
-				for (let device in zone.related_physdevs)
-					if (fs.access(`/sys/class/net/${device}`))
-						push(devices, device);
-
-			devices = sort(uniq(devices));
 		}
 
 		return devices;
@@ -1248,16 +1295,70 @@ return {
 			return '';
 		}));
 
-		let dir = split(rv.val, /[ \t,]/);
+		let dir = filter(split(rv.val, /[ \t,]+/), t => length(t));
 
-		for (let i = 0; i < 3 && i < length(dir); i++) {
-			if (dir[i] == "dst" || dir[i] == "dest")
+		if (length(dir) > 3)
+			return null;
+
+		for (let i, t in dir) {
+			if (t == "dst" || t == "dest")
 				(rv.dir ||= [])[i] = "dst";
-			else if (dir[i] == "src")
+			else if (t == "src")
 				(rv.dir ||= [])[i] = "src";
+			else
+				return null;
 		}
 
 		return length(rv.name) ? rv : null;
+	},
+
+	/* Resolve the `ipset` references of a rule or redirect section into a
+	 * list of { set, match, dirs } tuples, multiple references are AND-ed
+	 * by the templates. */
+	resolve_setmatches: function(data, matches, protos) {
+		let rv = [];
+
+		for (let match in matches) {
+			let set = filter(this.state.ipsets, s => (s.name == match.name))?.[0];
+
+			if (!set) {
+				this.warn_section(data, `references unknown set '${match.name}'`);
+				return null;
+			}
+
+			if (('inet_service' in set.types) && (length(filter(protos, p => p.invert)) || !ensure_tcpudp(protos))) {
+				this.warn_section(data, "references named set with port match but no UDP/TCP protocol, ignoring section");
+				return null;
+			}
+
+			let dirs = [];
+
+			for (let i, t in set.types) {
+				push(dirs, match.dir?.[i] || set.directions[i] || 'src');
+
+				/* a MAC address can only be matched as source */
+				if (t == 'ether_addr' && dirs[i] != 'src') {
+					this.warn_section(data, "destination MAC address matching not supported");
+					return null;
+				}
+			}
+
+			let same = filter(rv, e => (e.set == set && join(",", e.dirs) == join(",", dirs)));
+
+			if (length(filter(same, e => (e.match.invert == match.invert)))) {
+				this.warn_section(data, `references set '${match.name}' more than once, ignoring duplicate`);
+				continue;
+			}
+
+			if (length(same)) {
+				this.warn_section(data, `references set '${match.name}' both negated and non-negated, rule can never match`);
+				return null;
+			}
+
+			push(rv, { set, match, dirs });
+		}
+
+		return rv;
 	},
 
 	parse_cthelper: function(val) {
@@ -1319,15 +1420,27 @@ return {
 	},
 
 	parse_mac: function(val) {
-		let mac = this.parse_invert(val);
-		let m = mac ? match(mac.val, /^([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})$/i) : null;
+		let macregex = /^([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})$/i;
+		let rangeregex = /^([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})(-)([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})[:-]([0-9a-f]{1,2})$/i;
 
-		if (!m)
+		let mac = this.parse_invert(val);
+		let m = mac ? match(mac.val, macregex) : null;
+		let mrange = mac ? match(mac.val,rangeregex) : null;
+
+		if (!m && !mrange)
 			return null;
 
-		mac.mac = sprintf('%02x:%02x:%02x:%02x:%02x:%02x',
+		if (mrange && mrange[7] === '-') {
+			mac.mac = sprintf('%02x:%02x:%02x:%02x:%02x:%02x-%02x:%02x:%02x:%02x:%02x:%02x',
+		                  hex(mrange[1]), hex(mrange[2]), hex(mrange[3]),
+		                  hex(mrange[4]), hex(mrange[5]), hex(mrange[6]),
+		                  hex(mrange[8]), hex(mrange[9]), hex(mrange[10]),
+		                  hex(mrange[11]), hex(mrange[12]), hex(mrange[13]));
+		} else if (m) {
+			mac.mac = sprintf('%02x:%02x:%02x:%02x:%02x:%02x',
 		                  hex(m[1]), hex(m[2]), hex(m[3]),
 		                  hex(m[4]), hex(m[5]), hex(m[6]));
+		}
 
 		return mac;
 	},
@@ -1606,6 +1719,7 @@ return {
 			"dnat",
 			"snat",
 			"masquerade",
+			"npt",
 			"accept",
 			"reject",
 			"drop"
@@ -1778,6 +1892,9 @@ return {
 			val = defval;
 		}
 
+		if ((flags & LITERAL_LIST) && type(val) != "array")
+			val = (val == null) ? [] : [ val ];
+
 		for (val in to_array(val)) {
 			let res = this[fn](val);
 
@@ -1869,6 +1986,21 @@ return {
 	},
 
 	l4proto: function(family, proto) {
+		if (proto.names) {
+			let names = [];
+
+			for (let name in proto.names) {
+				if (name == 'icmp' && !family)
+					push(names, 'icmp', 'ipv6-icmp');
+				else if (name == 'icmp' && family == 6)
+					push(names, 'ipv6-icmp');
+				else
+					push(names, name);
+			}
+
+			return this.set(uniq(names));
+		}
+
 		switch (proto.name) {
 		case 'icmp':
 			switch (family ?? 0) {
@@ -1967,7 +2099,7 @@ return {
 			r.saddrs_pos, r.saddrs_neg, r.saddrs_masked,
 			r.sports_pos, r.sports_neg,
 			r.smacs_pos, r.smacs_neg,
-			r.ipset?.name, r.ipset?.invert, r.ipset?.fields,
+			map(r.setmatches || [], s => [ s.name, s.invert, s.fields ]),
 			r.utc_time,
 			r.start_date, r.stop_date,
 			r.start_time, r.stop_time,
@@ -2007,8 +2139,9 @@ return {
 		/* Only propagate ipsets whose fields match pre-DNAT-invariant source criteria;
 		 * destination IP/port sets matched the external target before DNAT and would
 		 * reject the rewritten packet in forward/input. */
-		let filter_ipset = (opts.ipset && !length(filter(opts.ipset.fields, f => match(f, / d(addr|port)$/))))
-			? opts.ipset : null;
+		let filter_setmatches = null_if_empty(filter(opts.setmatches || [], s =>
+			!length(filter(s.fields, f => match(f, / d(addr|port)$/)))
+		));
 
 		let filter_rule = {
 			name: opts.name,
@@ -2033,7 +2166,7 @@ return {
 			dports_neg: dports_neg,
 			smacs_pos: smacs_pos,
 			smacs_neg: smacs_neg,
-			ipset: filter_ipset,
+			setmatches: filter_setmatches,
 
 			utc_time: redir.utc_time,
 			start_date: redir.start_date,
@@ -2145,7 +2278,7 @@ return {
 			module: [ "string" ],
 			family: [ "family" ],
 			proto: [ "protocol", null, PARSE_LIST | FLATTEN_LIST | NO_INVERT ],
-			port: [ "port", null, NO_INVERT ]
+			port: [ "port", null, REQUIRED | NO_INVERT ]
 		});
 
 		if (helper === false) {
@@ -2186,12 +2319,12 @@ return {
 			synflood_rate: [ "limit", "25/second" ],
 			synflood_burst: [ "int", "50" ],
 
-			tcp_syncookies: [ "bool", "1" ],
-			tcp_ecn: [ "int" ],
-			tcp_window_scaling: [ "bool", "1" ],
+			tcp_syncookies: [ "bool", null, UNSUPPORTED ],
+			tcp_ecn: [ "int", null, UNSUPPORTED ],
+			tcp_window_scaling: [ "bool", null, UNSUPPORTED ],
 
-			accept_redirects: [ "bool" ],
-			accept_source_route: [ "bool" ],
+			accept_redirects: [ "bool", null, UNSUPPORTED ],
+			accept_source_route: [ "bool", null, UNSUPPORTED ],
 
 			auto_helper: [ "bool", "1" ],
 			custom_chains: [ "bool", null, UNSUPPORTED ],
@@ -2294,6 +2427,7 @@ return {
 
 		let match_devices = [];
 		let related_physdevs = [];
+		let related_l3devs = [];
 		let related_subnets = [];
 		let related_ubus_networks = [];
 		let match_subnets, masq_src_subnets, masq_dest_subnets;
@@ -2318,6 +2452,9 @@ return {
 
 				if (net.physdev && !e.invert)
 					push(related_physdevs, net.physdev);
+
+				if (net.device && net.device != net.physdev && !e.invert)
+					push(related_l3devs, net.device);
 
 				push(related_subnets, ...(net.ipaddrs || []));
 			}
@@ -2452,12 +2589,13 @@ return {
 
 		zone.related_subnets = related_subnets;
 		zone.related_physdevs = related_physdevs;
+		zone.related_l3devs = related_l3devs;
 
 		if (zone.masq || zone.masq6)
 			zone.dflags.snat = true;
 
 		if ((zone.auto_helper && !(zone.masq || zone.masq6)) || length(zone.helper)) {
-			zone.dflags.helper = true;
+			zone.dflags.helper = false;
 
 			for (let helper in (length(zone.helper) ? zone.helper : this.state.helpers)) {
 				if (!helper.available)
@@ -2471,9 +2609,11 @@ return {
 						proto: proto,
 						src: zone,
 						dports_pos: [ this.port(helper.port) ],
+						has_ports: true,
 						target: "helper",
 						set_helper: helper
 					});
+					zone.dflags.helper = true;
 				}
 			}
 		}
@@ -2663,7 +2803,7 @@ return {
 			device: [ "device", null, NO_INVERT ],
 			direction: [ "direction" ],
 
-			ipset: [ "setmatch" ],
+			ipset: [ "setmatch", null, PARSE_LIST | LITERAL_LIST ],
 			helper: [ "cthelper" ],
 			set_helper: [ "cthelper", null, NO_INVERT ],
 
@@ -2743,6 +2883,23 @@ return {
 			return;
 		}
 
+		let protos_neg = filter(rule.proto, p => p.invert);
+
+		if (length(protos_neg)) {
+			if (length(protos_neg) != length(rule.proto) || length(filter(protos_neg, p => p.any))) {
+				this.warn_section(data, "must not mix negated and plain protocols or negate 'all'");
+				return;
+			}
+			else if (rule.src_port || rule.dest_port || rule.icmp_type) {
+				this.warn_section(data, "must not combine a negated protocol with port or ICMP type matches");
+				return;
+			}
+
+			/* a negated protocol list matches none of its protocols, so it becomes one rule */
+			if (length(protos_neg) > 1)
+				rule.proto = [ { invert: true, names: map(protos_neg, p => p.name) } ];
+		}
+
 		switch (this.parse_bool(rule.log)) {
 		case true:
 			rule.log = `${rule.name}: `;
@@ -2752,26 +2909,15 @@ return {
 			delete rule.log;
 		}
 
-		let ipset;
+		let ipsets = this.resolve_setmatches(data, rule.ipset, rule.proto);
 
-		if (rule.ipset) {
-			ipset = filter(this.state.ipsets, s => (s.name == rule.ipset.name))?.[0];
-
-			if (!ipset) {
-				this.warn_section(data, `references unknown set '${rule.ipset.name}'`);
-				return;
-			}
-
-			if (('inet_service' in ipset.types) && !ensure_tcpudp(rule.proto)) {
-				this.warn_section(data, "references named set with port match but no UDP/TCP protocol, ignoring section");
-				return;
-			}
-		}
+		if (ipsets === null)
+			return;
 
 		let need_src_action_chain = (rule) => (rule.src?.zone?.log && rule.target != "accept");
 		let is_multi = (length(sources) > 1 || length(destinations) > 1);
 
-		let add_rule = (family, proto, saddrs, daddrs, sports, dports, icmptypes, icmpcodes, ipset, rule, src, dest) => {
+		let add_rule = (family, proto, saddrs, daddrs, sports, dports, icmptypes, icmpcodes, ipsets, rule, src, dest) => {
 			let rule_name = this.format_rule_comment(rule.name, src, dest, is_multi);
 
 			let r = {
@@ -2816,13 +2962,17 @@ return {
 				delete r.set_mark;
 			}
 
-			let set_types = map_setmatch(ipset, rule.ipset, proto.name);
+			delete r.ipset;
 
-			if (set_types !== set_types) {
-				this.warn_section(data, "destination MAC address matching not supported");
-				return;
-			} else if (set_types) {
-				r.ipset = { ...r.ipset, fields: set_types };
+			for (let e in ipsets) {
+				let set_types = map_setmatch(e.set, e.match, proto.name);
+
+				if (!set_types || set_types !== set_types) {
+					this.warn_section(data, `references set '${e.set.name}' that cannot be matched here, skipping`);
+					return;
+				}
+
+				push(r.setmatches ||= [], { ...e.match, name: e.set.name, fields: set_types });
 			}
 
 			if (r.target == "notrack") {
@@ -2896,6 +3046,15 @@ return {
 					let sip, dip, sports, dports, itypes4, itypes6;
 					let family = rule.family;
 
+					/* a port set cannot match a protocol without ports; skip the protocol
+					   instead of emitting an invalid rule */
+					let inapplicable = filter(ipsets, e => (('inet_service' in e.set.types) && proto.name != 'tcp' && proto.name != 'udp'));
+
+					if (length(inapplicable)) {
+						this.warn_section(data, `references set '${inapplicable[0].set.name}' with port match which does not apply to protocol '${proto.name}', skipping this protocol`);
+						continue;
+					}
+
 					switch (proto.name) {
 					case "icmp":
 						itypes4 = filter(rule.icmp_type || [], family_is_ipv4);
@@ -2918,7 +3077,7 @@ return {
 					dip = subnets_split_af(rule.dest_ip);
 
 					family = infer_family(family, [
-						ipset, "set match",
+						map(ipsets, e => e.set), "set match",
 						sip, "source IP",
 						dip, "destination IP",
 						src?.zone, "source zone",
@@ -2947,7 +3106,7 @@ return {
 
 					/* check if there's no AF specific bits, in this case we can do an AF agnostic rule */
 					if (!family && rule.target != "dscp" && !has_ipv4_specifics && !has_ipv6_specifics) {
-						add_rule(0, proto, [], [], sports, dports, null, null, ipset, rule, src, dest);
+						add_rule(0, proto, [], [], sports, dports, null, null, ipsets, rule, src, dest);
 					}
 
 					/* we need to emit one or two AF specific rules */
@@ -2959,10 +3118,10 @@ return {
 							for (let saddrs in subnets_group_by_masking(sip[0])) {
 								for (let daddrs in subnets_group_by_masking(dip[0])) {
 									if (length(icmp_types) || (!length(icmp_types) && !length(icmp_codes)))
-										add_rule(4, proto, saddrs, daddrs, sports, dports, icmp_types, null, ipset, rule, src, dest);
+										add_rule(4, proto, saddrs, daddrs, sports, dports, icmp_types, null, ipsets, rule, src, dest);
 
 									if (length(icmp_codes))
-										add_rule(4, proto, saddrs, daddrs, sports, dports, null, icmp_codes, ipset, rule, src, dest);
+										add_rule(4, proto, saddrs, daddrs, sports, dports, null, icmp_codes, ipsets, rule, src, dest);
 								}
 							}
 						}
@@ -2974,10 +3133,10 @@ return {
 							for (let saddrs in subnets_group_by_masking(sip[1])) {
 								for (let daddrs in subnets_group_by_masking(dip[1])) {
 									if (length(icmp_types) || (!length(icmp_types) && !length(icmp_codes)))
-										add_rule(6, proto, saddrs, daddrs, sports, dports, icmp_types, null, ipset, rule, src, dest);
+										add_rule(6, proto, saddrs, daddrs, sports, dports, icmp_types, null, ipsets, rule, src, dest);
 
 									if (length(icmp_codes))
-										add_rule(6, proto, saddrs, daddrs, sports, dports, null, icmp_codes, ipset, rule, src, dest);
+										add_rule(6, proto, saddrs, daddrs, sports, dports, null, icmp_codes, ipsets, rule, src, dest);
 								}
 							}
 						}
@@ -2998,7 +3157,7 @@ return {
 			src: [ "zone_ref", null, PARSE_LIST ],
 			dest: [ "zone_ref" ],
 
-			ipset: [ "setmatch" ],
+			ipset: [ "setmatch", null, PARSE_LIST | LITERAL_LIST ],
 			helper: [ "cthelper", null, NO_INVERT ],
 
 			proto: [ "protocol", "tcpudp", PARSE_LIST | FLATTEN_LIST ],
@@ -3070,21 +3229,10 @@ return {
 			delete redir.log;
 		}
 
-		let ipset;
+		let ipsets = this.resolve_setmatches(data, redir.ipset, redir.proto);
 
-		if (redir.ipset) {
-			ipset = filter(this.state.ipsets, s => (s.name == redir.ipset.name))?.[0];
-
-			if (!ipset) {
-				this.warn_section(data, `references unknown set '${redir.ipset.name}'`);
-				return;
-			}
-
-			if (('inet_service' in ipset.types) && !ensure_tcpudp(redir.proto)) {
-				this.warn_section(data, "references named set with port match but no UDP/TCP protocol, ignoring section");
-				return;
-			}
-		}
+		if (ipsets === null)
+			return;
 
 		let resolve_dest = (redir) => {
 			for (let zone in this.state.zones) {
@@ -3132,9 +3280,6 @@ return {
 
 			if (!redir.dest && redir.dest_ip && resolve_dest(redir))
 				this.warn_section(data, `does not specify a destination, assuming '${redir.dest.zone.name}'`);
-
-			if (!redir.dest_port)
-				redir.dest_port = redir.src_dport;
 
 			for (let src in sources) {
 				if (redir.helper && src?.zone)
@@ -3187,7 +3332,7 @@ return {
 
 		let is_multi = length(sources) > 1;
 
-		let add_rule = (family, proto, saddrs, daddrs, raddrs, sport, dport, rport, ipset, reflection_redir, src) => {
+		let add_rule = (family, proto, saddrs, daddrs, raddrs, sport, dport, rport, ipsets, reflection_redir, src) => {
 			let rule_name = reflection_redir ? reflection_redir.name : this.format_rule_comment(redir.name, src, redir.dest, is_multi);
 
 			let r = {
@@ -3217,13 +3362,17 @@ return {
 				rport: rport
 			};
 
-			let set_types = map_setmatch(ipset, redir.ipset, proto.name);
+			delete r.ipset;
 
-			if (set_types !== set_types) {
-				this.warn_section(data, "destination MAC address matching not supported");
-				return;
-			} else if (set_types) {
-				r.ipset = { ...r.ipset, fields: set_types };
+			for (let e in ipsets) {
+				let set_types = map_setmatch(e.set, e.match, proto.name);
+
+				if (!set_types || set_types !== set_types) {
+					this.warn_section(data, `references set '${e.set.name}' that cannot be matched here, skipping`);
+					return;
+				}
+
+				push(r.setmatches ||= [], { ...e.match, name: e.set.name, fields: set_types });
 			}
 
 			switch (r.target) {
@@ -3249,6 +3398,8 @@ return {
 			let is_port_redirection = ((r.target == "dnat" || r.target == "redirect") && is_local);
 
 			if (r.filter_rule && (is_port_forward || is_port_redirection)) {
+				let filter_dport = r.rport ? r.rport : dport;
+
 				this.create_dnat_filter_rule(redir, {
 					name: r.name,
 					is_local: is_local,
@@ -3267,13 +3418,13 @@ return {
 					sports_pos: r.sports_pos,
 					sports_neg: r.sports_neg,
 
-					dports_pos: map(filter_pos(to_array(r.rport)), this.port),
-					dports_neg: map(filter_neg(to_array(r.rport)), this.port),
+					dports_pos: map(filter_pos(to_array(filter_dport)), this.port),
+					dports_neg: map(filter_neg(to_array(filter_dport)), this.port),
 
 					smacs_pos: r.smacs_pos,
 					smacs_neg: r.smacs_neg,
 
-					ipset: r.ipset,
+					setmatches: r.setmatches,
 
 					counter: r.counter
 				});
@@ -3319,6 +3470,15 @@ return {
 				let sip, dip, rip, sport, dport, rport;
 				let family = redir.family;
 
+				/* a port set cannot match a protocol without ports; skip the protocol
+				   instead of emitting an invalid rule */
+				let inapplicable = filter(ipsets, e => (('inet_service' in e.set.types) && proto.name != 'tcp' && proto.name != 'udp'));
+
+				if (length(inapplicable)) {
+					this.warn_section(data, `references set '${inapplicable[0].set.name}' with port match which does not apply to protocol '${proto.name}', skipping this protocol`);
+					continue;
+				}
+
 				if (proto.name == "ipv6-icmp")
 					family = 6;
 
@@ -3357,7 +3517,7 @@ return {
 				}
 
 				family = infer_family(family, [
-					ipset, "set match",
+					map(ipsets, e => e.set), "set match",
 					sip, "source IP",
 					dip, "destination IP",
 					rip, "rewrite IP",
@@ -3378,6 +3538,17 @@ return {
 					(explicit_reflection || (src.zone.reflection != null ? src.zone.reflection : src.zone.masq6)));
 
 				if (reflect_v4 || reflect_v6) {
+					let reflection_sets = filter(ipsets, e => {
+						let set_types = map_setmatch(e.set, e.match, proto.name);
+
+						/* Only non-inverted destination endpoint sets can supply the
+						 * external address selector. Source matches need not apply to
+						 * clients in the reflection zone. */
+						return !e.match.invert && type(set_types) == "array" &&
+							!length(filter(set_types, t =>
+								t != "ip daddr" && t != "ip6 daddr" && t != `${proto.name} dport`));
+					});
+
 					let refredir = {
 						name: `${redir.name} (reflection)`,
 						helper: redir.helper,
@@ -3418,6 +3589,12 @@ return {
 						let refaddrs = (redir.reflection_src == "internal") ? iaddrs : eaddrs;
 
 						for (let i = 0; i <= 1; i++) {
+							let refsets = filter(reflection_sets, e => {
+								let set_types = map_setmatch(e.set, e.match, proto.name);
+								return (i ? "ip6 daddr" : "ip daddr") in set_types;
+							});
+							let ipset_only = length(refsets) && !length(dip);
+
 							if (i ? reflect_v6 : reflect_v4) {
 								let snat_addr = refaddrs[i]?.[0];
 
@@ -3447,10 +3624,12 @@ return {
 								else if (!length(iaddrs[i])) {
 									this.warn_section(data, "internal address range cannot be determined, disabling reflection");
 								}
-								else if (!is_same_zone && !length(eaddrs[i])) {
+								else if (!is_same_zone && !ipset_only && !length(eaddrs[i])) {
 									this.warn_section(data, "external address range cannot be determined, disabling reflection");
 								}
 								else {
+									let refl_dport = rport ? rport : dport;
+
 									if (!is_same_zone) {
 										refredir.src = rzone;
 										refredir.dest = null;
@@ -3458,13 +3637,13 @@ return {
 										refredir.dnat = false;
 
 										for (let saddrs in subnets_group_by_masking(iaddrs[i])) {
-											for (let daddrs in subnets_group_by_masking(eaddrs[i])) {
+											for (let daddrs in subnets_group_by_masking(ipset_only ? null : eaddrs[i])) {
 												let dnat_key = sprintf("%J", [ rzone.zone.name, i, proto.name, saddrs, daddrs ]);
 												if (seen_reflection_dnat[dnat_key])
 													continue;
 												seen_reflection_dnat[dnat_key] = true;
 
-												add_rule(i ? 6 : 4, proto, saddrs, daddrs, rip[i], sport, dport, rport, null, refredir, null);
+												add_rule(i ? 6 : 4, proto, saddrs, daddrs, rip[i], sport, dport, rport, refsets, refredir, null);
 											}
 										}
 									}
@@ -3479,7 +3658,7 @@ return {
 
 										for (let daddrs in subnets_group_by_masking(rip[i]))
 											for (let saddrs in subnets_group_by_masking(iaddrs[i]))
-												add_rule(i ? 6 : 4, proto, saddrs, daddrs, [ to_hostaddr(snat_addr) ], null, rport, null, null, refredir, null);
+												add_rule(i ? 6 : 4, proto, saddrs, daddrs, [ to_hostaddr(snat_addr) ], null, refl_dport, null, null, refredir, null);
 									}
 
 									if (!is_same_zone && redir.filter_rule) {
@@ -3501,9 +3680,9 @@ return {
 												daddrs_pos: map(rip[i], this.cidr),
 												sports_pos: map(filter_pos(to_array(sport)), this.port),
 												sports_neg: map(filter_neg(to_array(sport)), this.port),
-												dports_pos: map(filter_pos(to_array(rport)), this.port),
-												dports_neg: map(filter_neg(to_array(rport)), this.port),
-												ipset: null
+												dports_pos: map(filter_pos(to_array(refl_dport)), this.port),
+												dports_neg: map(filter_neg(to_array(refl_dport)), this.port),
+												setmatches: null
 											});
 										}
 									}
@@ -3523,7 +3702,7 @@ return {
 					if (family == null)
 						family = 4;
 
-					add_rule(family, proto, [], [], null, sport, dport, rport, ipset, null, src);
+					add_rule(family, proto, [], [], null, sport, dport, rport, ipsets, null, src);
 				}
 
 				/* we need to emit one or two AF specific rules */
@@ -3531,13 +3710,13 @@ return {
 					if ((!family || family == 4) && (!has_any_addr || has_ip4_addr)) {
 						for (let saddrs in subnets_group_by_masking(sip[0]))
 							for (let daddrs in subnets_group_by_masking(dip[0]))
-								add_rule(4, proto, saddrs, daddrs, rip[0], sport, dport, rport, ipset, null, src);
+								add_rule(4, proto, saddrs, daddrs, rip[0], sport, dport, rport, ipsets, null, src);
 					}
 
 					if ((!family || family == 6) && (!has_any_addr || has_ip6_addr)) {
 						for (let saddrs in subnets_group_by_masking(sip[1]))
 							for (let daddrs in subnets_group_by_masking(dip[1]))
-								add_rule(6, proto, saddrs, daddrs, rip[1], sport, dport, rport, ipset, null, src);
+								add_rule(6, proto, saddrs, daddrs, rip[1], sport, dport, rport, ipsets, null, src);
 					}
 				}
 			}
@@ -3600,7 +3779,7 @@ return {
 			return;
 		}
 
-		if (!(snat.target in ["accept", "snat", "masquerade"])) {
+		if (!(snat.target in ["accept", "snat", "masquerade", "npt"])) {
 			this.warn_section(data, "has invalid target specified, defaulting to masquerade");
 			snat.target = "masquerade";
 		}
@@ -3609,12 +3788,24 @@ return {
 			this.warn_section(data, "needs either 'snat_ip' or 'snat_port' for target snat, ignoring section");
 			return;
 		}
-		else if (snat.target != "snat" && snat.snat_ip) {
+		else if (snat.target == "npt" && snat.dest) {
+			this.warn_section(data, "must not use 'dest' for target npt, ignoring section");
+			return;
+		}
+		else if (snat.target == "npt" && (snat.src_port || snat.dest_port || snat.dest_ip)) {
+			this.warn_section(data, "must not use 'src_port', 'dest_port' or 'dest_ip' for target npt, ignoring section");
+			return;
+		}
+		else if (snat.target == "npt" && !npt_prefixes_valid(snat.src_ip, snat.snat_ip)) {
+			this.warn_section(data, "needs one prefix of the same family and length in 'src_ip' and 'snat_ip' for target npt, ignoring section");
+			return;
+		}
+		else if (!(snat.target in ["snat", "npt"]) && snat.snat_ip) {
 			this.warn_section(data, "must not use 'snat_ip' for non-snat target, ignoring section");
 			return;
 		}
-		else if (snat.target != "snat" && snat.snat_port) {
-			this.warn_section(data, "must not use 'snat_port' for non-snat target, ignoring section");
+		else if (snat.target != "snat" && snat.target != "masquerade" && snat.snat_port) {
+			this.warn_section(data, "must not use 'snat_port' for non-snat or non-masquerade target, ignoring section");
 			return;
 		}
 
@@ -3648,6 +3839,11 @@ return {
 
 		if ((snat.src && !length(sources)) || (snat.dest && !length(destinations)))
 			return;
+
+		if (snat.target == "npt" && !length(filter(sources, s => s?.zone)) && !snat.device) {
+			this.warn_section(data, "needs either 'src' or 'device' for target npt, ignoring section");
+			return;
+		}
 
 		let has_dest = !!snat.dest;
 		let is_multi = (length(sources) > 1 || length(destinations) > 1);
@@ -3696,6 +3892,33 @@ return {
 		let rip_check = subnets_split_af(snat.snat_ip);
 		if (length(rip_check[0]) > 1 || length(rip_check[1]) > 1)
 			this.warn_section(data, "specifies multiple rewrite addresses, using only first one");
+
+		/* The zone gets the npt flag, not the dnat flag: the dnat flag also
+		 * accepts all translated traffic, but the forward rules must decide. */
+		let add_npt_rules = (family, proto, internal, external, src) => {
+			let zone = src?.zone;
+			let rule_name = this.format_rule_comment(snat.name, src, null, is_multi);
+			let n = { ...snat, name: rule_name, family: family, proto: proto, has_addrs: true, has_ports: false };
+
+			if (zone) {
+				zone.dflags.snat = true;
+				zone.dflags.npt = true;
+			}
+
+			push(this.state.redirects ||= [], {
+				...n,
+				target: "snat",
+				saddrs_pos: [ this.cidr(internal) ],
+				prefix_map: [ this.cidr(internal), this.cidr(external) ],
+				chain: zone ? `srcnat_${zone.name}` : "srcnat"
+			}, {
+				...n,
+				target: "dnat",
+				daddrs_pos: [ this.cidr(external) ],
+				prefix_map: [ this.cidr(external), this.cidr(internal) ],
+				chain: zone ? `dstnat_${zone.name}` : "dstnat"
+			});
+		};
 
 		for (let src in sources) {
 			if (has_dest && src?.zone && !length(src.zone.match_devices)) {
@@ -3757,8 +3980,14 @@ return {
 							family = 4; /* default to IPv4 only for backwards compatibility, unless an explict family any was configured */
 					}
 
+					if (snat.target == "npt") {
+						let af = (family == 6) ? 1 : 0;
+
+						add_npt_rules(family, proto, sip[af][0], rip[af][0], src);
+					}
+
 					/* check if there's no AF specific bits, in this case we can do an AF agnostic rule */
-					if (!family && !length(sip[0]) && !length(sip[1]) && !length(dip[0]) && !length(dip[1]) && !length(rip[0]) && !length(rip[1])) {
+					else if (!family && !length(sip[0]) && !length(sip[1]) && !length(dip[0]) && !length(dip[1]) && !length(rip[0]) && !length(rip[1])) {
 						add_rule(0, proto, [], [], null, sport, dport, rport, snat, src, dest);
 					}
 
@@ -3795,7 +4024,11 @@ return {
 			chain: [ "identifier" ]
 		});
 
-		if (!inc.enabled) {
+		if (inc === false) {
+			this.warn_section(data, "skipped due to invalid options");
+			return;
+		}
+		else if (!inc.enabled) {
 			this.warn_section(data, "is disabled, ignoring section");
 			return;
 		}

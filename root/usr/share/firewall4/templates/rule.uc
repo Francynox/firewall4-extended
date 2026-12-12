@@ -3,7 +3,7 @@
 {%+ if (rule.family && !rule.has_addrs): -%}
 	meta nfproto {{ fw4.nfproto(rule.family) }} {%+ endif -%}
 {%+ if (!rule.proto.any && !rule.has_ports && !rule.icmp_types && !rule.icmp_codes): -%}
-	meta l4proto {{ fw4.l4proto(rule.family, rule.proto) }} {%+ endif -%}
+	meta l4proto {{ rule.proto.invert ? '!= ' : '' }}{{ fw4.l4proto(rule.family, rule.proto) }} {%+ endif -%}
 {%+ if (rule.iifnames): -%}
 	iifname {{ fw4.set(rule.iifnames) }} {%+ endif -%}
 {%+ if (rule.oifnames): -%}
@@ -41,7 +41,7 @@
 {%+ if (rule.helper): -%}
 	ct helper{% if (rule.helper.invert): %} !={% endif %} {{ fw4.quote(rule.helper.name, true) }} {%+ endif -%}
 {%+ if (rule.limit): -%}
-	limit rate {{ rule.limit.rate }}/{{ rule.limit.unit }}
+	limit rate{% if (rule.limit.invert): %} over{% endif %} {{ rule.limit.rate }}/{{ rule.limit.unit }}
 	{%- if (rule.limit_burst): %} burst {{ rule.limit_burst }} packets{% endif %} {%+ endif -%}
 {%+ if (rule.start_date && rule.stop_date): -%}
 	meta time {{ fw4.datestamp(rule.start_date) }}-{{ fw4.datestamp(rule.stop_date) }} {%+
@@ -67,10 +67,10 @@
 	meta mark{% if (rule.mark.invert): %} !={% endif %} {{ fw4.hex(rule.mark.mark) }} {%+ endif -%}
 {%+ if (rule.dscp): -%}
 	{{ fw4.ipproto(rule.family) }} dscp{% if (rule.dscp.invert): %} !={% endif %} {{ fw4.hex(rule.dscp.dscp) }} {%+ endif -%}
-{%+ if (rule.ipset): -%}
-	{{ fw4.concat(rule.ipset.fields) }}{{
-		rule.ipset.invert ? ' !=' : ''
-	}} @{{ rule.ipset.name }} {%+ endif -%}
+{%+ for (let set in rule.setmatches): -%}
+	{{ fw4.concat(set.fields) }}{{
+		set.invert ? ' !=' : ''
+	}} @{{ set.name }} {%+ endfor -%}
 {%+ if (rule.log && rule.log_limit): -%}
 	limit rate {{ rule.log_limit.rate }}/{{ rule.log_limit.unit }} log prefix {{ fw4.quote(rule.log, true) }}
 		{%+ include("rule.uc", { fw4, zone, rule: { ...rule, log: 0 } }) %}
