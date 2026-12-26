@@ -1,0 +1,327 @@
+Testing `log_invalid_zone` filtering in `config defaults`:
+- Zone group (`internal`) + wildcard zone (`vpn`) emits `iifname` on `input`/`forward` and `oifname` on `output` before `limit rate`, keeping wildcard devices outside nftables sets
+- `log_invalid_zone` without `log_invalid` emits warning and is ignored
+- Unknown zone or empty group resolves to no devices and suppresses `drop_invalid_*` chains
+
+-- Testcase --
+{%
+	fw4.load(false);
+
+	// Case 1: full ruleset from uci/firewall.json (`internal`, `vpn`)
+	include("./root/usr/share/firewall4/templates/ruleset.uc", { fw4 });
+
+	// Case 2: log_invalid_zone without log_invalid
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ drop_invalid: "1", log_invalid_zone: "lan" });
+	printf("case2: %J\n", fw4.state.defaults.log_invalid_zone);
+
+	// Case 3: unknown zone and empty group -> disables log_invalid (fail-closed)
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ drop_invalid: "1", log_invalid: "1", log_invalid_zone: [ "nonexistent", "empty_grp" ] });
+	fw4.resolve_log_invalid_zones();
+	printf("case3: log_invalid=%J devices=%J\n", fw4.state.defaults.log_invalid, fw4.state.defaults.log_invalid_devices);
+%}
+-- End --
+
+-- File uci/helpers.json --
+{}
+-- End --
+
+-- File uci/firewall.json --
+{
+	"defaults": [
+		{
+			"input": "REJECT",
+			"output": "ACCEPT",
+			"forward": "REJECT",
+			"drop_invalid": "1",
+			"log_invalid": "1",
+			"log_invalid_zone": [ "internal", "vpn" ]
+		}
+	],
+	"zone": [
+		{
+			"name": "lan",
+			"device": [ "br-lan" ],
+			"auto_helper": "0"
+		},
+		{
+			"name": "guest",
+			"device": [ "br-guest" ],
+			"auto_helper": "0"
+		},
+		{
+			"name": "wan",
+			"device": [ "pppoe-wan" ],
+			"auto_helper": "0"
+		},
+		{
+			"name": "vpn",
+			"device": [ "wg+" ],
+			"auto_helper": "0"
+		}
+	],
+	"zone_group": [
+		{
+			"name": "internal",
+			"zone": [ "lan", "guest" ]
+		},
+		{
+			"name": "empty_grp",
+			"zone": []
+		}
+	]
+}
+-- End --
+
+-- Expect stdout --
+table inet fw4
+flush table inet fw4
+
+table inet fw4 {
+	#
+	# Defines
+	#
+
+	define lan_devices = { "br-lan" }
+	define lan_subnets = {  }
+
+	define guest_devices = { "br-guest" }
+	define guest_subnets = {  }
+
+	define wan_devices = { "pppoe-wan" }
+	define wan_subnets = {  }
+
+	define vpn_devices = { "wg*" }
+	define vpn_subnets = {  }
+
+
+	#
+	# User includes
+	#
+
+	include "/etc/nftables.d/*.nft"
+
+
+	#
+	# Filter rules
+	#
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+
+		iif "lo" accept comment "!fw4: Accept traffic from loopback"
+
+		ct state vmap { established : accept, related : accept, invalid : jump drop_invalid_input } comment "!fw4: Handle inbound flows"
+		iifname "br-lan" jump input_lan comment "!fw4: Handle lan IPv4/IPv6 input traffic"
+		iifname "br-guest" jump input_guest comment "!fw4: Handle guest IPv4/IPv6 input traffic"
+		iifname "pppoe-wan" jump input_wan comment "!fw4: Handle wan IPv4/IPv6 input traffic"
+		iifname "wg*" jump input_vpn comment "!fw4: Handle vpn IPv4/IPv6 input traffic"
+		jump handle_reject
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+
+		ct state vmap { established : accept, related : accept, invalid : jump drop_invalid_forward } comment "!fw4: Handle forwarded flows"
+		iifname "br-lan" jump forward_lan comment "!fw4: Handle lan IPv4/IPv6 forward traffic"
+		iifname "br-guest" jump forward_guest comment "!fw4: Handle guest IPv4/IPv6 forward traffic"
+		iifname "pppoe-wan" jump forward_wan comment "!fw4: Handle wan IPv4/IPv6 forward traffic"
+		iifname "wg*" jump forward_vpn comment "!fw4: Handle vpn IPv4/IPv6 forward traffic"
+		jump handle_reject
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+
+		oif "lo" accept comment "!fw4: Accept traffic towards loopback"
+
+		ct state vmap { established : accept, related : accept, invalid : jump drop_invalid_output } comment "!fw4: Handle outbound flows"
+		oifname "br-lan" jump output_lan comment "!fw4: Handle lan IPv4/IPv6 output traffic"
+		oifname "br-guest" jump output_guest comment "!fw4: Handle guest IPv4/IPv6 output traffic"
+		oifname "pppoe-wan" jump output_wan comment "!fw4: Handle wan IPv4/IPv6 output traffic"
+		oifname "wg*" jump output_vpn comment "!fw4: Handle vpn IPv4/IPv6 output traffic"
+	}
+
+	chain prerouting {
+		type filter hook prerouting priority filter; policy accept;
+	}
+
+	chain handle_reject {
+		meta l4proto tcp reject with tcp reset comment "!fw4: Reject TCP traffic"
+		reject with icmpx type port-unreachable comment "!fw4: Reject any other traffic"
+	}
+
+	chain drop_invalid_input {
+		iifname { "br-lan", "br-guest" } limit rate 10/minute log prefix "drop invalid input: "
+		iifname "wg*" limit rate 10/minute log prefix "drop invalid input: "
+		counter drop comment "!fw4: Drop invalid inbound flows"
+	}
+
+	chain drop_invalid_forward {
+		iifname { "br-lan", "br-guest" } limit rate 10/minute log prefix "drop invalid forward: "
+		iifname "wg*" limit rate 10/minute log prefix "drop invalid forward: "
+		counter drop comment "!fw4: Drop invalid forwarded flows"
+	}
+
+	chain drop_invalid_output {
+		oifname { "br-lan", "br-guest" } limit rate 10/minute log prefix "drop invalid output: "
+		oifname "wg*" limit rate 10/minute log prefix "drop invalid output: "
+		counter drop comment "!fw4: Drop invalid outbound flows"
+	}
+
+	chain input_lan {
+		jump reject_from_lan
+	}
+
+	chain output_lan {
+		jump accept_to_lan
+	}
+
+	chain forward_lan {
+		jump reject_to_lan
+	}
+
+	chain accept_to_lan {
+		oifname "br-lan" counter accept comment "!fw4: accept lan IPv4/IPv6 traffic"
+	}
+
+	chain reject_from_lan {
+		iifname "br-lan" counter jump handle_reject comment "!fw4: reject lan IPv4/IPv6 traffic"
+	}
+
+	chain reject_to_lan {
+		oifname "br-lan" counter jump handle_reject comment "!fw4: reject lan IPv4/IPv6 traffic"
+	}
+
+	chain input_guest {
+		jump reject_from_guest
+	}
+
+	chain output_guest {
+		jump accept_to_guest
+	}
+
+	chain forward_guest {
+		jump reject_to_guest
+	}
+
+	chain accept_to_guest {
+		oifname "br-guest" counter accept comment "!fw4: accept guest IPv4/IPv6 traffic"
+	}
+
+	chain reject_from_guest {
+		iifname "br-guest" counter jump handle_reject comment "!fw4: reject guest IPv4/IPv6 traffic"
+	}
+
+	chain reject_to_guest {
+		oifname "br-guest" counter jump handle_reject comment "!fw4: reject guest IPv4/IPv6 traffic"
+	}
+
+	chain input_wan {
+		jump reject_from_wan
+	}
+
+	chain output_wan {
+		jump accept_to_wan
+	}
+
+	chain forward_wan {
+		jump reject_to_wan
+	}
+
+	chain accept_to_wan {
+		oifname "pppoe-wan" counter accept comment "!fw4: accept wan IPv4/IPv6 traffic"
+	}
+
+	chain reject_from_wan {
+		iifname "pppoe-wan" counter jump handle_reject comment "!fw4: reject wan IPv4/IPv6 traffic"
+	}
+
+	chain reject_to_wan {
+		oifname "pppoe-wan" counter jump handle_reject comment "!fw4: reject wan IPv4/IPv6 traffic"
+	}
+
+	chain input_vpn {
+		jump reject_from_vpn
+	}
+
+	chain output_vpn {
+		jump accept_to_vpn
+	}
+
+	chain forward_vpn {
+		jump reject_to_vpn
+	}
+
+	chain accept_to_vpn {
+		oifname "wg*" counter accept comment "!fw4: accept vpn IPv4/IPv6 traffic"
+	}
+
+	chain reject_from_vpn {
+		iifname "wg*" counter jump handle_reject comment "!fw4: reject vpn IPv4/IPv6 traffic"
+	}
+
+	chain reject_to_vpn {
+		oifname "wg*" counter jump handle_reject comment "!fw4: reject vpn IPv4/IPv6 traffic"
+	}
+
+
+	#
+	# NAT rules
+	#
+
+	chain dstnat {
+		type nat hook prerouting priority dstnat; policy accept;
+	}
+
+	chain srcnat {
+		type nat hook postrouting priority srcnat; policy accept;
+	}
+
+
+	#
+	# Raw rules (notrack)
+	#
+
+	chain raw_prerouting {
+		type filter hook prerouting priority raw; policy accept;
+	}
+
+	chain raw_output {
+		type filter hook output priority raw; policy accept;
+	}
+
+
+	#
+	# Mangle rules
+	#
+
+	chain mangle_prerouting {
+		type filter hook prerouting priority mangle; policy accept;
+	}
+
+	chain mangle_postrouting {
+		type filter hook postrouting priority mangle; policy accept;
+	}
+
+	chain mangle_input {
+		type filter hook input priority mangle; policy accept;
+	}
+
+	chain mangle_output {
+		type route hook output priority mangle; policy accept;
+	}
+
+	chain mangle_forward {
+		type filter hook forward priority mangle; policy accept;
+	}
+}
+case2: null
+case3: log_invalid=null devices=null
+-- End --
+
+-- Expect stderr --
+[!] ubus rule option 'log_invalid_zone' has no effect without 'log_invalid' enabled
+[!] Section defaults option 'log_invalid_zone' references unknown zone or zone group 'nonexistent', ignoring
+-- End --

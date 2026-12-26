@@ -118,7 +118,7 @@ table inet fw4 {
 		iif "lo" accept comment "!fw4: Accept traffic from loopback"
 
 {% fw4.includes('chain-prepend', 'input') %}
-		ct state vmap { established : accept, related : accept{% if (fw4.default_option("drop_invalid")): %}, invalid : drop{% endif %} } comment "!fw4: Handle inbound flows"
+		ct state vmap { established : accept, related : accept{% if (fw4.default_option("drop_invalid")): %}, invalid : {{ fw4.default_option("log_invalid")?.input ? "jump drop_invalid_input" : "drop" }}{% endif %} } comment "!fw4: Handle inbound flows"
 {% if (fw4.default_option("synflood_protect") && fw4.default_option("synflood_rate")): %}
 		tcp flags & (fin | syn | rst | ack) == syn jump syn_flood comment "!fw4: Rate limit TCP syn packets"
 {% endif %}
@@ -141,7 +141,7 @@ table inet fw4 {
 		meta l4proto { tcp, udp } flow offload @ft;
 {% endif %}
 {% fw4.includes('chain-prepend', 'forward') %}
-		ct state vmap { established : accept, related : accept{% if (fw4.default_option("drop_invalid")): %}, invalid : drop{% endif %} } comment "!fw4: Handle forwarded flows"
+		ct state vmap { established : accept, related : accept{% if (fw4.default_option("drop_invalid")): %}, invalid : {{ fw4.default_option("log_invalid")?.forward ? "jump drop_invalid_forward" : "drop" }}{% endif %} } comment "!fw4: Handle forwarded flows"
 {% for (let rule in fw4.rules("forward")): %}
 		{%+ include("rule.uc", { fw4, zone: (rule.src?.zone?.log_limit ? rule.src.zone : rule.dest?.zone), rule }) %}
 {% endfor %}
@@ -160,7 +160,7 @@ table inet fw4 {
 		oif "lo" accept comment "!fw4: Accept traffic towards loopback"
 
 {% fw4.includes('chain-prepend', 'output') %}
-		ct state vmap { established : accept, related : accept{% if (fw4.default_option("drop_invalid")): %}, invalid : drop{% endif %} } comment "!fw4: Handle outbound flows"
+		ct state vmap { established : accept, related : accept{% if (fw4.default_option("drop_invalid")): %}, invalid : {{ fw4.default_option("log_invalid")?.output ? "jump drop_invalid_output" : "drop" }}{% endif %} } comment "!fw4: Handle outbound flows"
 {% for (let rule in fw4.rules("output")): %}
 		{%+ include("rule.uc", { fw4, zone: null, rule }) %}
 {% endfor %}
@@ -221,6 +221,24 @@ table inet fw4 {
 	}
 
 {% endif %}
+{% if (fw4.default_option("drop_invalid") && fw4.default_option("log_invalid")):
+	let log_invalid = fw4.default_option("log_invalid");
+	let lim = fw4.default_option("log_invalid_limit");
+	let lim_str = (lim && lim.rate > 0) ? `limit rate ${lim.rate}/${lim.unit} ` : '';
+	let dev_groups = fw4.default_option("log_invalid_devices") || [ null ];
+	for (let dir in [ [ "input", "inbound", "iifname" ], [ "forward", "forwarded", "iifname" ], [ "output", "outbound", "oifname" ] ]):
+		if (log_invalid[dir[0]]):
+%}
+	chain drop_invalid_{{ dir[0] }} {
+{%			for (let devs in dev_groups): %}
+		{{ devs ? `${dir[2]} ${fw4.set(devs)} ` : '' }}{{ lim_str }}log prefix "drop invalid {{ dir[0] }}: "
+{%			endfor %}
+		counter drop comment "!fw4: Drop invalid {{ dir[1] }} flows"
+	}
+
+{%		endif;
+	endfor;
+endif %}
 {% for (let zone in fw4.zones()): %}
 	chain input_{{ zone.name }} {
 {%  fw4.includes('chain-prepend', `input_${zone.name}`) %}

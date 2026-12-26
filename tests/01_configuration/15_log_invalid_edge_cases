@@ -1,0 +1,199 @@
+Testing `log_invalid` edge cases:
+- `log_invalid 'forward'` with `log_invalid_limit '0'` (unlimited logging, omits `limit rate`)
+- `log_invalid '1'` without `drop_invalid` (warning, ignored)
+- `log_invalid '0'` with `drop_invalid '1'` (disabled)
+- `log_invalid 'bogus'` (invalid value warning, falls back to disabled while preserving other defaults)
+- `log_invalid_limit '!10/minute'` (negation rejected, falls back to default `10/minute` while preserving other defaults)
+- `log_invalid` list containing empty string `[""]` (rejected instead of matching `input`)
+- `log_invalid` mixing boolean and other values (`"0 forward"`, `["1", "0"]`) (rejected while preserving other defaults)
+
+-- Testcase --
+{%
+	fw4.load(false);
+
+	// Case 1: unlimited logging (log_invalid_limit '0') rendered in ruleset
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ drop_invalid: "1", log_invalid: "forward", log_invalid_limit: "0" });
+	include("./root/usr/share/firewall4/templates/ruleset.uc", { fw4 });
+
+	// Case 2: log_invalid without drop_invalid
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ drop_invalid: "0", log_invalid: "1" });
+	printf("case2: %J\n", fw4.state.defaults.log_invalid);
+
+	// Case 3: log_invalid explicitly disabled
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ drop_invalid: "1", log_invalid: "0" });
+	printf("case3: %J\n", fw4.state.defaults.log_invalid);
+
+	// Case 4: invalid value in log_invalid preserves other defaults
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ output: "ACCEPT", drop_invalid: "1", log_invalid: "bogus" });
+	printf("case4: output=%s drop_invalid=%J log_invalid=%J\n",
+		fw4.state.defaults.output, fw4.state.defaults.drop_invalid, fw4.state.defaults.log_invalid);
+
+	// Case 5: negated log_invalid_limit falls back to default 10/minute
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ output: "ACCEPT", drop_invalid: "1", log_invalid: "1", log_invalid_limit: "!10/minute" });
+	printf("case5: output=%s limit=%d/%s log_invalid=%J\n",
+		fw4.state.defaults.output, fw4.state.defaults.log_invalid_limit.rate,
+		fw4.state.defaults.log_invalid_limit.unit, fw4.state.defaults.log_invalid);
+
+	// Case 6: empty string element in log_invalid list does not match 'input'
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ output: "ACCEPT", drop_invalid: "1", log_invalid: [ "" ] });
+	printf("case6: output=%s log_invalid=%J\n",
+		fw4.state.defaults.output, fw4.state.defaults.log_invalid);
+
+	// Case 7: mixed boolean and chain/boolean values in log_invalid are rejected
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ output: "ACCEPT", drop_invalid: "1", log_invalid: "0 forward" });
+	printf("case7a: output=%s log_invalid=%J\n",
+		fw4.state.defaults.output, fw4.state.defaults.log_invalid);
+
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ output: "ACCEPT", drop_invalid: "1", log_invalid: [ "1", "0" ] });
+	printf("case7b: output=%s log_invalid=%J\n",
+		fw4.state.defaults.output, fw4.state.defaults.log_invalid);
+
+	// Case 8: log_invalid '0' without drop_invalid emits no spurious warning
+	fw4.state.defaults = null;
+	fw4.parse_defaults({ drop_invalid: "0", log_invalid: "0" });
+	printf("case8: log_invalid=%J\n", fw4.state.defaults.log_invalid);
+%}
+-- End --
+
+-- File uci/helpers.json --
+{}
+-- End --
+
+-- File uci/firewall.json --
+{}
+-- End --
+
+-- Expect stdout --
+table inet fw4
+flush table inet fw4
+
+table inet fw4 {
+	#
+	# Defines
+	#
+
+
+	#
+	# User includes
+	#
+
+	include "/etc/nftables.d/*.nft"
+
+
+	#
+	# Filter rules
+	#
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+
+		iif "lo" accept comment "!fw4: Accept traffic from loopback"
+
+		ct state vmap { established : accept, related : accept, invalid : drop } comment "!fw4: Handle inbound flows"
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+
+		ct state vmap { established : accept, related : accept, invalid : jump drop_invalid_forward } comment "!fw4: Handle forwarded flows"
+	}
+
+	chain output {
+		type filter hook output priority filter; policy drop;
+
+		oif "lo" accept comment "!fw4: Accept traffic towards loopback"
+
+		ct state vmap { established : accept, related : accept, invalid : drop } comment "!fw4: Handle outbound flows"
+	}
+
+	chain prerouting {
+		type filter hook prerouting priority filter; policy accept;
+	}
+
+	chain handle_reject {
+		meta l4proto tcp reject with tcp reset comment "!fw4: Reject TCP traffic"
+		reject with icmpx type port-unreachable comment "!fw4: Reject any other traffic"
+	}
+
+	chain drop_invalid_forward {
+		log prefix "drop invalid forward: "
+		counter drop comment "!fw4: Drop invalid forwarded flows"
+	}
+
+
+	#
+	# NAT rules
+	#
+
+	chain dstnat {
+		type nat hook prerouting priority dstnat; policy accept;
+	}
+
+	chain srcnat {
+		type nat hook postrouting priority srcnat; policy accept;
+	}
+
+
+	#
+	# Raw rules (notrack)
+	#
+
+	chain raw_prerouting {
+		type filter hook prerouting priority raw; policy accept;
+	}
+
+	chain raw_output {
+		type filter hook output priority raw; policy accept;
+	}
+
+
+	#
+	# Mangle rules
+	#
+
+	chain mangle_prerouting {
+		type filter hook prerouting priority mangle; policy accept;
+	}
+
+	chain mangle_postrouting {
+		type filter hook postrouting priority mangle; policy accept;
+	}
+
+	chain mangle_input {
+		type filter hook input priority mangle; policy accept;
+	}
+
+	chain mangle_output {
+		type route hook output priority mangle; policy accept;
+	}
+
+	chain mangle_forward {
+		type filter hook forward priority mangle; policy accept;
+	}
+}
+case2: null
+case3: null
+case4: output=accept drop_invalid=true log_invalid=null
+case5: output=accept limit=10/minute log_invalid={ "input": true, "forward": true, "output": true }
+case6: output=accept log_invalid=null
+case7a: output=accept log_invalid=null
+case7b: output=accept log_invalid=null
+case8: log_invalid=null
+-- End --
+
+-- Expect stderr --
+[!] ubus rule option 'log_invalid' has no effect without 'drop_invalid' enabled
+[!] ubus rule option 'log_invalid' specifies invalid value 'bogus'
+[!] ubus rule option 'log_invalid_limit' must not be negated
+[!] ubus rule option 'log_invalid' specifies invalid value ''
+[!] ubus rule option 'log_invalid' must be either a single boolean or a list of chain names
+[!] ubus rule option 'log_invalid' must be either a single boolean or a list of chain names
+-- End --

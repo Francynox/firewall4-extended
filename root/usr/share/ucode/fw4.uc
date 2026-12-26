@@ -870,6 +870,8 @@ return {
 			this.cursor.foreach("firewall", "zone_group", g => self.parse_zone_group(g));
 		}
 
+		this.resolve_log_invalid_zones();
+
 
 		//
 		// Build list of rules
@@ -970,7 +972,7 @@ return {
 		return this.cursor.get_all("firewall", sid);
 	},
 
-	parse_options: function(s, spec) {
+	parse_options: function(s, spec, fallback) {
 		let rv = {};
 
 		for (let key, val in spec) {
@@ -981,12 +983,14 @@ return {
 
 			let res = this[parsefn](s, key, datatype, defval, flags);
 
-			if (res !== res)
-				return false;
+			if (res !== res || (type(res) == "object" && res.invert && (flags & NO_INVERT))) {
+				if (res === res)
+					this.warn_section(s, `option '${key}' must not be negated`);
 
-			if (type(res) == "object" && res.invert && (flags & NO_INVERT)) {
-				this.warn_section(s, `option '${key}' must not be negated`);
-				return false;
+				if (!fallback)
+					return false;
+
+				res = (defval != null) ? this[parsefn]({}, key, datatype, defval, flags) : null;
 			}
 
 			if (res != null) {
@@ -1160,6 +1164,21 @@ return {
 			return false;
 		else
 			return null;
+	},
+
+	parse_log_invalid: function(val) {
+		let b = this.parse_bool(val);
+		if (b != null)
+			return b;
+
+		if (type(val) != "string" || !length(val))
+			return null;
+
+		return this.parse_enum(val, [
+			"input",
+			"forward",
+			"output"
+		]);
 	},
 
 	parse_family: function(val) {
@@ -2311,6 +2330,9 @@ return {
 			forward: [ "policy", "drop" ],
 
 			drop_invalid: [ "bool" ],
+			log_invalid: [ "log_invalid", null, PARSE_LIST ],
+			log_invalid_limit: [ "limit", "10/minute", NO_INVERT ],
+			log_invalid_zone: [ "identifier", null, PARSE_LIST ],
 			tcp_reject_code: [ "reject_code", "tcp-reset" ],
 			any_reject_code: [ "reject_code", "port-unreachable" ],
 
@@ -2333,14 +2355,90 @@ return {
 			flow_offloading_hw: [ "bool", "0" ],
 
 			auto_includes: [ "bool", "1" ]
-		});
+		}, true);
 
 		if (defs.synflood_protect === null)
 			defs.synflood_protect = defs.syn_flood;
 
 		delete defs.syn_flood;
 
+		if (defs.log_invalid) {
+			let has_bool = false;
+			let chains = {};
+
+			for (let v in defs.log_invalid) {
+				if (type(v) == "bool") {
+					has_bool = true;
+					if (v)
+						chains = { input: true, forward: true, output: true };
+				}
+				else {
+					chains[v] = true;
+				}
+			}
+
+			if (has_bool && length(defs.log_invalid) > 1) {
+				this.warn_section(data, "option 'log_invalid' must be either a single boolean or a list of chain names");
+				delete defs.log_invalid;
+			}
+			else if (!length(chains)) {
+				delete defs.log_invalid;
+			}
+			else if (!defs.drop_invalid) {
+				this.warn_section(data, "option 'log_invalid' has no effect without 'drop_invalid' enabled");
+				delete defs.log_invalid;
+			}
+			else {
+				defs.log_invalid = chains;
+			}
+		}
+
+		if (defs.log_invalid_zone && !defs.log_invalid) {
+			this.warn_section(data, "option 'log_invalid_zone' has no effect without 'log_invalid' enabled");
+			delete defs.log_invalid_zone;
+		}
+
 		this.state.defaults = defs;
+	},
+
+	resolve_log_invalid_zones: function() {
+		let defs = this.state.defaults;
+		if (!defs?.drop_invalid || !defs.log_invalid || !defs.log_invalid_zone)
+			return;
+
+		let plain = [], wildcards = [], seen = {};
+
+		for (let name in defs.log_invalid_zone) {
+			let z = this.get_zone(name);
+			let g = z ? null : this.get_zone_group(name);
+
+			if (!z && !g) {
+				this.warn(`Section defaults option 'log_invalid_zone' references unknown zone or zone group '${name}', ignoring`);
+				continue;
+			}
+
+			for (let zone in (z ? [ z ] : g.zones)) {
+				for (let dev in (zone.match_devices || [])) {
+					if (dev == '+' || dev == '/never/' || seen[dev])
+						continue;
+					seen[dev] = true;
+					push((index(dev, '*') > -1) ? wildcards : plain, dev);
+				}
+			}
+		}
+
+		let groups = [];
+		if (length(plain))
+			push(groups, plain);
+		for (let wc in wildcards)
+			push(groups, [ wc ]);
+
+		if (!length(groups)) {
+			delete defs.log_invalid;
+			return;
+		}
+
+		defs.log_invalid_devices = groups;
 	},
 
 	parse_zone: function(data) {

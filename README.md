@@ -1,6 +1,6 @@
 # OpenWrt firewall4-extended
 
-An enhanced replacement for OpenWrt's [`firewall4`](https://github.com/openwrt/firewall4) (nftables firewall). Adds first-class **Zone Groups**, multi-valued zone lists, granular per-DNAT filter rules, and decoupled NAT reflection.
+An enhanced replacement for OpenWrt's [`firewall4`](https://github.com/openwrt/firewall4) (nftables firewall). Adds first-class **Zone Groups**, multi-valued zone lists, granular per-DNAT filter rules, decoupled NAT reflection, and optional invalid packet drop logging.
 
 Backward-compatible with standard UCI `/etc/config/firewall` configurations (see [Breaking Changes & Caveats](#breaking-changes--caveats) regarding non-UCI DNAT).
 
@@ -38,6 +38,13 @@ Decouples NAT reflection from ingress zone masquerading (`masq`/`masq6`) via tri
 - **Negated `src_dip` guard**: skips unsafe cross-zone reflection when `src_dip` is negated.
 
 See [ADR 0001: Decouple NAT Reflection](docs/adr/0001-decouple-nat-reflection-from-zone-masquerade.md).
+
+### 4. Invalid Packet Drop Logging
+Optionally log packets dropped by `option drop_invalid '1'` in `config defaults` with zero fast-path overhead (via `ct state vmap` jumping to per-direction `drop_invalid_<chain>` chains):
+
+- `option log_invalid '1'` enables logging on `input`, `forward`, and `output`, or restrict to specific chains (e.g. `option log_invalid 'forward'` or `list log_invalid 'forward'` / `'output'`).
+- `option log_invalid_zone 'internal'` (or `list log_invalid_zone 'lan'` / `'guest'`) restricts invalid packet logging to the listed zones or Zone Groups (matched via `iifname` on `input`/`forward` and `oifname` on `output`, evaluated before `limit rate`).
+- `option log_invalid_limit '10/minute'` (default `10/minute`; set to `'0'` to disable rate limiting) rate-limits log messages per direction while always counting and dropping all invalid packets.
 
 ---
 
