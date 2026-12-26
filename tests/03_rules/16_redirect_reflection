@@ -298,14 +298,69 @@ and enforces safety guards against self-reflection and negated src_dip.
 			"src_dport": "8089",
 			"dest_ip": "192.168.26.100",
 			"target": "dnat"
+		},
+		{
+			"name": "Negated src_dip multi-src mixed reflection",
+			"src": [ "wan", "lan" ],
+			"dest": "lan",
+			"proto": "udp",
+			"src_dip": "!192.168.26.53",
+			"src_dport": "5355",
+			"dest_ip": "192.168.26.53",
+			"dest_port": "5355",
+			"target": "dnat",
+			"reflection": 1
+		},
+		{
+			"name": "Negated src_dip external reflection",
+			"src": "lan",
+			"dest": "lan",
+			"proto": "udp",
+			"src_dip": "!192.168.26.53",
+			"src_dport": "5356",
+			"dest_ip": "192.168.26.53",
+			"dest_port": "5356",
+			"target": "dnat",
+			"reflection": 1,
+			"reflection_src": "external"
+		},
+		{
+			"name": "Negated src_dip cross-zone external reflection",
+			"src": "wan",
+			"dest": "lan",
+			"proto": "udp",
+			"src_dip": "!10.11.12.194",
+			"src_dport": "5357",
+			"dest_ip": "192.168.26.53",
+			"dest_port": "5357",
+			"target": "dnat",
+			"reflection": 1,
+			"reflection_src": "external"
+		},
+		{
+			"name": "Negated src_dip multi-src mixed external reflection",
+			"src": [ "wan", "lan" ],
+			"dest": "lan",
+			"proto": "udp",
+			"src_dip": "!192.168.26.53",
+			"src_dport": "5358",
+			"dest_ip": "192.168.26.53",
+			"dest_port": "5358",
+			"target": "dnat",
+			"reflection": 1,
+			"reflection_src": "external"
 		}
 	]
 }
 -- End --
 
 -- Expect stderr --
-[!] Section @redirect[13] (Negated src_dip explicit reflection) cannot reflect redirect with negated 'src_dip', disabling reflection
+[!] Section @redirect[13] (Negated src_dip explicit reflection) cannot reflect cross-zone redirect with negated 'src_dip', disabling reflection
 [!] Section @redirect[14] (Missing IP redirect explicit) external address range cannot be determined, disabling reflection
+[!] Section @redirect[16] (Negated src_dip multi-src mixed reflection) skipping cross-zone reflection with negated 'src_dip' (keeping same-zone hairpin for 'lan')
+[!] Section @redirect[17] (Negated src_dip external reflection) cannot reflect same-zone redirect with negated 'src_dip' and reflection_src 'external', disabling reflection
+[!] Section @redirect[18] (Negated src_dip cross-zone external reflection) cannot reflect cross-zone redirect with negated 'src_dip', disabling reflection
+[!] Section @redirect[19] (Negated src_dip multi-src mixed external reflection) cannot reflect cross-zone redirect with negated 'src_dip' or same-zone hairpin with reflection_src 'external', disabling reflection
 -- End --
 
 -- Expect stdout --
@@ -405,6 +460,9 @@ table inet fw4 {
 		ct status dnat ip daddr 192.168.26.100 tcp dport 8000 counter jump accept_to_lan comment "!fw4: Unmasq zone omitted reflection"
 		ct status dnat ip daddr 192.168.26.100 tcp dport 8001 counter jump accept_to_lan comment "!fw4: Explicit reflection_zone opt-in"
 		ct status dnat ip daddr 192.168.26.53 udp dport 53 counter jump accept_to_lan comment "!fw4: Negated src_dip explicit reflection"
+		ct status dnat ip daddr 192.168.26.53 udp dport 5355 counter jump accept_to_lan comment "!fw4: Negated src_dip multi-src mixed reflection [wan -> lan]"
+		ct status dnat ip daddr 192.168.26.53 udp dport 5357 counter jump accept_to_lan comment "!fw4: Negated src_dip cross-zone external reflection"
+		ct status dnat ip daddr 192.168.26.53 udp dport 5358 counter jump accept_to_lan comment "!fw4: Negated src_dip multi-src mixed external reflection [wan -> lan]"
 		jump drop_to_wan
 	}
 
@@ -478,6 +536,9 @@ table inet fw4 {
 		ct status dnat ip daddr 192.168.26.100 tcp dport 9001 counter jump accept_to_lan comment "!fw4: Masq zone explicit redirect override (reflection)"
 		ct status dnat ip saddr != 192.168.26.53 ip daddr 192.168.26.53 udp dport 53 counter jump accept_to_lan comment "!fw4: Same-zone DNS hijack auto"
 		ct status dnat ip daddr 192.168.26.53 tcp dport 5353 counter jump accept_to_lan comment "!fw4: Same-zone explicit reflection"
+		ct status dnat ip daddr 192.168.26.53 udp dport 5355 counter jump accept_to_lan comment "!fw4: Negated src_dip multi-src mixed reflection [lan -> lan]"
+		ct status dnat ip daddr 192.168.26.53 udp dport 5356 counter jump accept_to_lan comment "!fw4: Negated src_dip external reflection"
+		ct status dnat ip daddr 192.168.26.53 udp dport 5358 counter jump accept_to_lan comment "!fw4: Negated src_dip multi-src mixed external reflection [lan -> lan]"
 		jump drop_to_lan
 	}
 
@@ -542,6 +603,9 @@ table inet fw4 {
 		meta nfproto ipv4 tcp dport 8000 counter dnat 192.168.26.100:8000 comment "!fw4: Unmasq zone omitted reflection"
 		meta nfproto ipv4 tcp dport 8001 counter dnat 192.168.26.100:8001 comment "!fw4: Explicit reflection_zone opt-in"
 		ip daddr != 10.11.12.194 udp dport 53 counter dnat 192.168.26.53:53 comment "!fw4: Negated src_dip explicit reflection"
+		ip daddr != 192.168.26.53 udp dport 5355 counter dnat 192.168.26.53:5355 comment "!fw4: Negated src_dip multi-src mixed reflection [wan -> lan]"
+		ip daddr != 10.11.12.194 udp dport 5357 counter dnat 192.168.26.53:5357 comment "!fw4: Negated src_dip cross-zone external reflection"
+		ip daddr != 192.168.26.53 udp dport 5358 counter dnat 192.168.26.53:5358 comment "!fw4: Negated src_dip multi-src mixed external reflection [wan -> lan]"
 	}
 
 	chain dstnat_routed {
@@ -569,6 +633,9 @@ table inet fw4 {
 		ip saddr != 192.168.26.53 udp dport 53 counter dnat 192.168.26.53:53 comment "!fw4: Same-zone DNS hijack auto"
 		meta nfproto ipv4 tcp dport 5353 counter dnat 192.168.26.53:5353 comment "!fw4: Same-zone explicit reflection"
 		ip saddr != 192.168.26.53 ip daddr != 192.168.26.1 udp dport 5354 counter dnat 192.168.26.53:53 comment "!fw4: Same-zone DNS hijack explicit reflection"
+		ip daddr != 192.168.26.53 udp dport 5355 counter dnat 192.168.26.53:5355 comment "!fw4: Negated src_dip multi-src mixed reflection [lan -> lan]"
+		ip daddr != 192.168.26.53 udp dport 5356 counter dnat 192.168.26.53:5356 comment "!fw4: Negated src_dip external reflection"
+		ip daddr != 192.168.26.53 udp dport 5358 counter dnat 192.168.26.53:5358 comment "!fw4: Negated src_dip multi-src mixed external reflection [lan -> lan]"
 	}
 
 	chain srcnat_lan {
@@ -580,6 +647,7 @@ table inet fw4 {
 		ip saddr 192.168.26.0/24 ip daddr 192.168.26.100 tcp dport 9001 snat 192.168.26.1 comment "!fw4: Masq zone explicit redirect override (reflection)"
 		ct status dnat ip saddr 192.168.26.0/24 ip daddr 192.168.26.53 tcp dport 5353 snat 192.168.26.1 comment "!fw4: Same-zone explicit reflection (reflection)"
 		ct status dnat ip saddr 192.168.26.0/24 ip daddr 192.168.26.53 udp dport 53 snat 192.168.26.1 comment "!fw4: Same-zone DNS hijack explicit reflection (reflection)"
+		ct status dnat ip saddr 192.168.26.0/24 ip daddr 192.168.26.53 udp dport 5355 snat 192.168.26.1 comment "!fw4: Negated src_dip multi-src mixed reflection (reflection)"
 	}
 
 	chain dstnat_noaddr {

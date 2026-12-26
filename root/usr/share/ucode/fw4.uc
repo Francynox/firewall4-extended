@@ -3447,13 +3447,15 @@ return {
 
 		let explicit_reflection = (redir.reflection === true || (redir.reflection !== false && length(redir.reflection_zone)));
 		let reflection_allowed = (redir.reflection !== false);
-		let warned_neg_src_dip = false;
+		let neg_src_dip_skipped_same_external = false;
+		let neg_src_dip_skipped_cross = false;
+		let neg_src_dip_hairpin_zones = [];
 		let rzones = (redir.target == "dnat" && reflection_allowed && length(redir.reflection_zone))
 			? this.resolve_zone_refs(redir.reflection_zone, data)
 			: (redir.dest ? [ redir.dest ] : []);
 
 		if (redir.target == "dnat" && reflection_allowed && redir.reflection_src == "external" &&
-		    length(sources) > 1 && (length(rip_check[0]) || length(rip_check[1]))) {
+		    !redir.src_dip?.invert && length(sources) > 1 && (length(rip_check[0]) || length(rip_check[1]))) {
 			let reflecting_sources = filter(sources, s => s?.zone && (
 				(length(rip_check[0]) && (explicit_reflection || (s.zone.reflection != null ? s.zone.reflection : s.zone.masq))) ||
 				(length(rip_check[1]) && (explicit_reflection || (s.zone.reflection != null ? s.zone.reflection : s.zone.masq6)))
@@ -3572,9 +3574,11 @@ return {
 						let is_same_zone = (rzone.zone == src.zone);
 
 						if (redir.src_dip?.invert && (!is_same_zone || redir.reflection_src == "external")) {
-							if (explicit_reflection && !warned_neg_src_dip) {
-								this.warn_section(data, "cannot reflect redirect with negated 'src_dip', disabling reflection");
-								warned_neg_src_dip = true;
+							if (explicit_reflection) {
+								if (is_same_zone)
+									neg_src_dip_skipped_same_external = true;
+								else
+									neg_src_dip_skipped_cross = true;
 							}
 							continue;
 						}
@@ -3656,6 +3660,9 @@ return {
 										refredir.target = "snat";
 										refredir.dnat = is_same_zone;
 
+										if (is_same_zone && redir.src_dip?.invert && !(rzone.zone.name in neg_src_dip_hairpin_zones))
+											push(neg_src_dip_hairpin_zones, rzone.zone.name);
+
 										for (let daddrs in subnets_group_by_masking(rip[i]))
 											for (let saddrs in subnets_group_by_masking(iaddrs[i]))
 												add_rule(i ? 6 : 4, proto, saddrs, daddrs, [ to_hostaddr(snat_addr) ], null, refl_dport, null, null, refredir, null);
@@ -3720,6 +3727,19 @@ return {
 					}
 				}
 			}
+		}
+
+		if (neg_src_dip_skipped_same_external) {
+			if (neg_src_dip_skipped_cross)
+				this.warn_section(data, "cannot reflect cross-zone redirect with negated 'src_dip' or same-zone hairpin with reflection_src 'external', disabling reflection");
+			else
+				this.warn_section(data, "cannot reflect same-zone redirect with negated 'src_dip' and reflection_src 'external', disabling reflection");
+		}
+		else if (neg_src_dip_skipped_cross) {
+			if (length(neg_src_dip_hairpin_zones))
+				this.warn_section(data, `skipping cross-zone reflection with negated 'src_dip' (keeping same-zone hairpin for ${join(', ', map(neg_src_dip_hairpin_zones, z => `'${z}'`))})`);
+			else
+				this.warn_section(data, "cannot reflect cross-zone redirect with negated 'src_dip', disabling reflection");
 		}
 	},
 
