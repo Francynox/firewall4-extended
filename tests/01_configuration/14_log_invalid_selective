@@ -1,5 +1,5 @@
-Testing selective `log_invalid` chain list (`forward`, `output`) with a custom
-`log_invalid_limit`. Non-selected chains (`input`) keep direct `invalid : drop`.
+Testing selective `log_invalid_chain` (`forward`, `output`) with `log_invalid '1'`
+and a custom `log_invalid_limit`. Non-selected chains (`input`) keep direct `invalid : drop`.
 
 -- Testcase --
 {%
@@ -26,7 +26,8 @@ Testing selective `log_invalid` chain list (`forward`, `output`) with a custom
 			"output": "ACCEPT",
 			"forward": "REJECT",
 			"drop_invalid": "1",
-			"log_invalid": [ "forward", "output" ],
+			"log_invalid": "1",
+			"log_invalid_chain": [ "forward", "output" ],
 			"log_invalid_limit": "5/second"
 		}
 	]

@@ -42,7 +42,8 @@ See [ADR 0001: Decouple NAT Reflection](docs/adr/0001-decouple-nat-reflection-fr
 ### 4. Invalid Packet Drop Logging
 Optionally log packets dropped by `option drop_invalid '1'` in `config defaults` with zero fast-path overhead (via `ct state vmap` jumping to per-direction `drop_invalid_<chain>` chains):
 
-- `option log_invalid '1'` enables logging on `input`, `forward`, and `output`, or restrict to specific chains (e.g. `option log_invalid 'forward'` or `list log_invalid 'forward'` / `'output'`).
+- `option log_invalid '1'` enables logging on `input`, `forward`, and `output` by default.
+- `option log_invalid_chain 'forward'` (or `list log_invalid_chain 'forward'` / `'output'`) restricts invalid packet logging to the selected chains (leave unset for all chains).
 - `option log_invalid_zone 'internal'` (or `list log_invalid_zone 'lan'` / `'guest'`) restricts invalid packet logging to the listed zones or Zone Groups (matched via `iifname` on `input`/`forward` and `oifname` on `output`, evaluated before `limit rate`).
 - `option log_invalid_limit '10/minute'` (default `10/minute`; set to `'0'` to disable rate limiting) rate-limits log messages per direction while always counting and dropping all invalid packets.
 

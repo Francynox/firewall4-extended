@@ -19,7 +19,7 @@ Testing `log_invalid_zone` filtering in `config defaults`:
 	fw4.state.defaults = null;
 	fw4.parse_defaults({ drop_invalid: "1", log_invalid: "1", log_invalid_zone: [ "nonexistent", "empty_grp" ] });
 	fw4.resolve_log_invalid_zones();
-	printf("case3: log_invalid=%J devices=%J\n", fw4.state.defaults.log_invalid, fw4.state.defaults.log_invalid_devices);
+	printf("case3: log_invalid=%J chains=%J devices=%J\n", fw4.state.defaults.log_invalid, fw4.state.defaults.log_invalid_chains, fw4.state.defaults.log_invalid_devices);
 %}
 -- End --
 
@@ -318,7 +318,7 @@ table inet fw4 {
 	}
 }
 case2: null
-case3: log_invalid=null devices=null
+case3: log_invalid=null chains=null devices=null
 -- End --
 
 -- Expect stderr --

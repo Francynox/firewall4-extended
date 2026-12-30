@@ -1421,11 +1421,7 @@ return {
 			return null;
 	},
 
-	parse_log_invalid: function(val) {
-		let b = this.parse_bool(val);
-		if (b != null)
-			return b;
-
+	parse_log_invalid_chain: function(val) {
 		if (type(val) != "string" || !length(val))
 			return null;
 
@@ -2585,7 +2581,8 @@ return {
 			forward: [ "policy", "drop" ],
 
 			drop_invalid: [ "bool" ],
-			log_invalid: [ "log_invalid", null, PARSE_LIST ],
+			log_invalid: [ "bool" ],
+			log_invalid_chain: [ "log_invalid_chain", null, PARSE_LIST ],
 			log_invalid_limit: [ "limit", "10/minute", NO_INVERT ],
 			log_invalid_zone: [ "identifier", null, PARSE_LIST ],
 			tcp_reject_code: [ "reject_code", "tcp-reset" ],
@@ -2617,40 +2614,33 @@ return {
 
 		delete defs.syn_flood;
 
-		if (defs.log_invalid) {
-			let has_bool = false;
-			let chains = {};
+		if (defs.log_invalid && !defs.drop_invalid) {
+			this.warn_section(data, "option 'log_invalid' has no effect without 'drop_invalid' enabled");
+			delete defs.log_invalid;
+		}
 
-			for (let v in defs.log_invalid) {
-				if (type(v) == "bool") {
-					has_bool = true;
-					if (v)
-						chains = { input: true, forward: true, output: true };
-				}
-				else {
-					chains[v] = true;
-				}
-			}
-
-			if (has_bool && length(defs.log_invalid) > 1) {
-				this.warn_section(data, "option 'log_invalid' must be either a single boolean or a list of chain names");
-				delete defs.log_invalid;
-			}
-			else if (!length(chains)) {
-				delete defs.log_invalid;
-			}
-			else if (!defs.drop_invalid) {
-				this.warn_section(data, "option 'log_invalid' has no effect without 'drop_invalid' enabled");
-				delete defs.log_invalid;
-			}
-			else {
-				defs.log_invalid = chains;
-			}
+		if (defs.log_invalid_chain && !defs.log_invalid) {
+			this.warn_section(data, "option 'log_invalid_chain' has no effect without 'log_invalid' enabled");
+			delete defs.log_invalid_chain;
 		}
 
 		if (defs.log_invalid_zone && !defs.log_invalid) {
 			this.warn_section(data, "option 'log_invalid_zone' has no effect without 'log_invalid' enabled");
 			delete defs.log_invalid_zone;
+		}
+
+		if (defs.log_invalid) {
+			let chains = {};
+
+			if (defs.log_invalid_chain) {
+				for (let c in defs.log_invalid_chain)
+					chains[c] = true;
+			}
+			else {
+				chains = { input: true, forward: true, output: true };
+			}
+
+			defs.log_invalid_chains = chains;
 		}
 
 		this.state.defaults = defs;
@@ -2690,6 +2680,7 @@ return {
 
 		if (!length(groups)) {
 			delete defs.log_invalid;
+			delete defs.log_invalid_chains;
 			return;
 		}
 
